@@ -18,6 +18,7 @@
 #include "measure.h"
 #include "config_manager.h"
 #include "button.h"
+#include "log_manager.h"
 
 static const char *TAG = "main";
 
@@ -68,7 +69,7 @@ gpio_set_level(CONVERTER_EN_PIN, 1);
         .base_path = "/spiffs",
         .partition_label = NULL,
         .max_files = 5,
-        .format_if_mount_failed = true
+        .format_if_mount_failed = false //zmiana przy log manager
     };
     if (esp_vfs_spiffs_register(&spiffs_conf) != ESP_OK) {
         ESP_LOGE(TAG, "Błąd montowania SPIFFS. Pliki audio będą niedostępne.");
@@ -87,6 +88,9 @@ gpio_set_level(CONVERTER_EN_PIN, 1);
             closedir(dir);
         }
     }
+
+    //zapisywanie logow do pliku
+    log_manager_init();
 
     audio_init();
 

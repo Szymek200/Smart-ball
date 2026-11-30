@@ -8,6 +8,7 @@ idf_component_register(
         "audio_player.c"
         "config_manager.c"
         "button.c"
+        "log_manager.c"
     INCLUDE_DIRS
         "."
     REQUIRES

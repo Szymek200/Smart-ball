@@ -21,11 +21,19 @@
 
 //dla dev board
 
-#define MODEM_UART_TX_PIN      11//4  // Pin RX w modemie- czerowny
-#define MODEM_UART_RX_PIN      10  // Pin TX w modemie - bialy
+//#define MODEM_UART_TX_PIN      11//4  // Pin RX w modemie- czerowny
+//#define MODEM_UART_RX_PIN      10  // Pin TX w modemie - bialy
+
 //#define MODEM_UART_RTS_PIN     19  // niepodlaczone
 //#define MODEM_PWRKEY_PIN       9   // Sterowanie włączeniem (P/R)
 //#define MODEM_PEN_PIN          12   // niepodlaczone
+
+//moja plytka
+
+#define MODEM_UART_TX_PIN      11//4  // Pin RX w modemie- czerowny
+#define MODEM_UART_RX_PIN      12
+
+#define GSM_POWER_PIN GPIO_NUM_3
 
 extern QueueHandle_t gps_queue; 
 

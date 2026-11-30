@@ -111,8 +111,25 @@ bool sim7070g_send_cmd_check(const char *cmd, const char *expected_resp, uint32_
 // --- GŁÓWNA INICJALIZACJA GSM ---
 
 void startGSMtwo(void) {
+
+
+    gpio_config_t gsm_power_conf = {
+    .pin_bit_mask = (1ULL << GSM_POWER_PIN),
+    .mode = GPIO_MODE_OUTPUT,
+    .pull_up_en = GPIO_PULLUP_DISABLE,
+    .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    .intr_type = GPIO_INTR_DISABLE
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&gsm_power_conf));
+
+    // Włączenie zasilania GSM
+    gpio_set_level(GSM_POWER_PIN, 1);
+
     ESP_LOGI(TAG, "Oczekiwanie na uruchomienie modemu SIM7070G...");
     vTaskDelay(pdMS_TO_TICKS(2000)); 
+
+
 
     // Konfiguracja UART 
     uart_config_t uart_config = {

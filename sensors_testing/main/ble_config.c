@@ -1,7 +1,11 @@
 #include "ble_config.h"
 #include "esp_log.h"
-#include "nvs_flash.h"
-#include "nvs.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include "sdkconfig.h"
+#include "esp_timer.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -9,12 +13,15 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "host/ble_store.h"
-#include "freertos/timers.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nimble/nimble_npl.h"
+#include "nimble/hci_common.h"
 
 #include "measure.h"
 #include "config_manager.h"
 
-// Deklaracja prototypu funkcji systemowej magazynu NimBLE w ESP-IDF
+
 void ble_store_config_init(void);
 
 static const char *TAG = "BLE_CONFIG";
@@ -22,9 +29,52 @@ static const char *TAG = "BLE_CONFIG";
 static uint16_t gatt_char_val_handle;
 static uint8_t ble_addr_type;
 
+#define PAIRING_WINDOW_MS 60000
+
+#define AUTO_PAIR_IF_EMPTY 1
+
+#if defined(CONFIG_BT_NIMBLE_MAX_BONDS) && CONFIG_BT_NIMBLE_MAX_BONDS > 0
+#define MAX_BONDED_PEERS CONFIG_BT_NIMBLE_MAX_BONDS
+#else
+#define MAX_BONDED_PEERS 3
+#endif
+
+
 static bool is_pairing_mode = false;
-static TimerHandle_t pairing_timer = NULL;
-static void pairing_timer_cb(TimerHandle_t xTimer);
+static int64_t pairing_deadline_us = 0;
+static bool reset_pending = false;
+static bool reset_failed = false;
+static bool reset_done = false;
+static bool closing_link = false;
+static bool link_was_bonded = false;
+static bool link_repairing = false;
+static bool link_verified = false;
+
+// Dostęp z button_task / ble_data_tx_task.
+static atomic_int ui_state = BLE_UI_OFF;
+static atomic_bool ble_ready = false;
+static struct ble_npl_event advertise_event;
+static struct ble_npl_event pairing_event;
+static struct ble_npl_event reset_event;
+static struct ble_npl_callout pairing_timer;
+
+static void advertise_event_cb(struct ble_npl_event *ev);
+static void pairing_event_cb(struct ble_npl_event *ev);
+static void reset_event_cb(struct ble_npl_event *ev);
+static void pairing_timer_cb(struct ble_npl_event *ev);
+static void request_advertise(void);
+static void finish_reset(void);
+static bool stop_advertising(void);
+
+static void set_ui_state(ble_ui_state_t state)
+{
+    atomic_store(&ui_state, state);
+}
+
+ble_ui_state_t ble_get_ui_state(void)
+{
+    return (ble_ui_state_t)atomic_load(&ui_state);
+}
 
 // Zmienne konfiguracyjne z pliku measure
 extern float config_wake_ths_g;
@@ -33,7 +83,7 @@ extern int config_idle_time_s;
 extern float crash_threshold_g;
 
 bool is_phone_connected = false;
-static volatile bool is_notify_enabled = false;
+static atomic_bool is_notify_enabled = false;
 
 // Usługa GATT: "D7863B5F-AD11-431D-8A2D-05BD307ACB96"
 static const ble_uuid128_t gatt_svr_svc_uuid =
@@ -56,23 +106,25 @@ static int ble_app_gap_event(struct ble_gap_event *event, void *arg);
 static int gatt_svr_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg);
 
 // Przechowujemy identyfikator aktywnego połączenia i uchwyt charakterystyki
-static uint16_t active_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static atomic_uint_least16_t active_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t gatt_data_char_val_handle;
 
 // Tablica charakterystyk GATT
 static const struct ble_gatt_chr_def gatt_svr_chrs[] = {
     {
-        // 1. Charakterystyka konfiguracyjna (ZAPIS / ODCZYT)
+        //Charakterystyka konfiguracyjna (ZAPIS / ODCZYT)
         .uuid = &gatt_svr_chr_uuid.u,
         .access_cb = gatt_svr_chr_access,
-        .flags = BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_NO_RSP,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
+                 BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE_ENC |
+                 BLE_GATT_CHR_F_WRITE_NO_RSP,
         .val_handle = &gatt_char_val_handle,
     },
     {
-        // 2. Charakterystyka NOTIFY
+        //Charakterystyka NOTIFY
         .uuid = &gatt_data_chr_uuid.u,
         .access_cb = gatt_svr_chr_access,
-        .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC,
+        .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
         .val_handle = &gatt_data_char_val_handle,
     },
     { 0 } 
@@ -95,6 +147,7 @@ void ble_config_init(void) {
     rc = nimble_port_init();
     if (rc != 0) {
         ESP_LOGE(TAG, "Błąd nimble_port_init: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
         return;
     }
 
@@ -102,11 +155,11 @@ void ble_config_init(void) {
     ble_hs_cfg.sync_cb = ble_app_on_sync;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT; 
     
-    // Włączenie trwałego parowania (Bonding)
+    // Wlączenie trwalego parowania (Bonding)
     ble_hs_cfg.sm_bonding = 1; 
     ble_hs_cfg.sm_sc = 1; // Secure Connections    
     
-    // Dystrybucja kluczy szyfrujących
+    // Dystrybucja kluczy szyfrujacych
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
  
@@ -116,12 +169,14 @@ void ble_config_init(void) {
     rc = ble_gatts_count_cfg(gatt_svr_svcs);
     if (rc != 0) {
         ESP_LOGE(TAG, "Błąd ble_gatts_count_cfg: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
         return;
     }
 
     rc = ble_gatts_add_svcs(gatt_svr_svcs);
     if (rc != 0) {
         ESP_LOGE(TAG, "Błąd ble_gatts_add_svcs: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
         return;
     }
 
@@ -131,12 +186,19 @@ void ble_config_init(void) {
     }
 
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
-    // Wywołanie rejestracji sterownika NVS w NimBLE
+    
     ble_store_config_init();
+
+    
+    ble_npl_event_init(&advertise_event, advertise_event_cb, NULL);
+    ble_npl_event_init(&pairing_event, pairing_event_cb, NULL);
+    ble_npl_event_init(&reset_event, reset_event_cb, NULL);
+    ble_npl_callout_init(&pairing_timer, nimble_port_get_dflt_eventq(),
+                         pairing_timer_cb, NULL);
 
     nimble_port_freertos_init(ble_host_task);
 
-    // Zadanie wysyłające powiadomienia danych
+
     xTaskCreate(ble_data_tx_task, "ble_data_tx_task", 4096, NULL, 5, NULL);
 }
 
@@ -146,124 +208,302 @@ static void ble_host_task(void *param) {
     nimble_port_freertos_deinit();
 }
 
-static void ble_app_on_sync(void) {
-    int rc = ble_hs_util_ensure_addr(0);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Błąd ble_hs_util_ensure_addr: %d", rc);
-    }
+static bool pairing_expired(void)
+{
+    return is_pairing_mode && pairing_deadline_us != 0 &&
+           esp_timer_get_time() >= pairing_deadline_us;
+}
 
-    rc = ble_hs_id_infer_auto(0, &ble_addr_type);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Błąd ble_hs_id_infer_auto: %d", rc);
-        return;
-    }
+static void close_pairing_mode(void)
+{
+    is_pairing_mode = false;
+    pairing_deadline_us = 0;
+    ble_npl_callout_stop(&pairing_timer);
+}
 
-    ESP_LOGI(TAG, "BLE Zsynchronizowany. Startowanie rozgłaszania...");
+static void request_advertise(void)
+{
+  
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advertise_event);
+}
+
+static void advertise_event_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
     ble_app_advertise();
 }
 
-static void ble_app_advertise(void) {
-    struct ble_gap_adv_params adv_params;
-    struct ble_hs_adv_fields fields;
-    const char *name = "SmartBall";
+static bool stop_advertising(void)
+{
+    if (!ble_gap_adv_active()) return true;
+    int rc = ble_gap_adv_stop();
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "Nie można zatrzymać reklamowania: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
+        return false;
+    }
+    return true;
+}
 
-    memset(&fields, 0, sizeof(fields));
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.name = (uint8_t *)name;
-    fields.name_len = strlen(name);
-    fields.name_is_complete = 1;
+static bool disconnect_current_link(void)
+{
+    uint16_t handle = atomic_load(&active_conn_handle);
+    if (handle == BLE_HS_CONN_HANDLE_NONE) return true;
+    closing_link = true;
+    link_verified = false;
+    if (ble_get_ui_state() == BLE_UI_CONNECTED) set_ui_state(BLE_UI_OFF);
+    atomic_store(&is_notify_enabled, false);
+    int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "Nie można rozłączyć telefonu: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
+        return false;
+    }
+    return true;
+}
 
-    int rc = ble_gap_adv_set_fields(&fields);
+static int get_bonded_peers(ble_addr_t *peers, int *count)
+{
+    *count = 0;
+    int rc = ble_store_util_bonded_peers(peers, count, MAX_BONDED_PEERS);
+    if (rc != 0) ESP_LOGE(TAG, "Błąd odczytu listy bondów: %d", rc);
+    return rc;
+}
+
+static bool peer_is_bonded(const ble_addr_t *addr)
+{
+    ble_addr_t peers[MAX_BONDED_PEERS];
+    int count;
+    if (get_bonded_peers(peers, &count) != 0) return false;
+    for (int i = 0; i < count; ++i) {
+        // 0/2 = public/public identity, 1/3 = random/random identity.
+        if ((peers[i].type & 1) == (addr->type & 1) &&
+            memcmp(peers[i].val, addr->val, sizeof(addr->val)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ble_app_on_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
     if (rc != 0) {
-        ESP_LOGE(TAG, "Błąd ble_gap_adv_set_fields: %d", rc);
+        ESP_LOGE(TAG, "Błąd ble_hs_util_ensure_addr: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
+        return;
+    }
+    rc = ble_hs_id_infer_auto(0, &ble_addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Błąd ble_hs_id_infer_auto: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
+        return;
+    }
+    atomic_store(&ble_ready, true);
+    ESP_LOGI(TAG, "BLE zsynchronizowany");
+    if (!reset_pending && !reset_failed && !reset_done) request_advertise();
+}
+
+static void ble_app_advertise(void)
+{
+    if (!atomic_load(&ble_ready) || reset_pending || reset_failed || reset_done ||
+        atomic_load(&active_conn_handle) != BLE_HS_CONN_HANDLE_NONE ||
+        ble_gap_adv_active()) return;
+
+    if (pairing_expired()) close_pairing_mode();
+
+    ble_addr_t bonded_addrs[MAX_BONDED_PEERS];
+    int num_bonded;
+    int rc = get_bonded_peers(bonded_addrs, &num_bonded);
+    if (rc != 0) {
+        
+        set_ui_state(BLE_UI_ERROR);
         return;
     }
 
-    memset(&adv_params, 0, sizeof(adv_params));
+    if (!is_pairing_mode && num_bonded == 0) {
+#if AUTO_PAIR_IF_EMPTY
+        is_pairing_mode = true;
+        pairing_deadline_us = 0;
+#else
+        set_ui_state(BLE_UI_OFF);
+        return;
+#endif
+    }
+
+    struct ble_gap_adv_params adv_params = {0};
+    struct ble_hs_adv_fields fields = {0};
+    struct ble_hs_adv_fields rsp = {0};
+    const char *name = "SmartBall";
+    fields.flags = BLE_HS_ADV_F_BREDR_UNSUP;
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
-    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    int32_t duration_ms = BLE_HS_FOREVER;
 
-    // MECHANIZM WHITE-LIST
-    ble_addr_t bonded_addrs[3];
-    int num_bonded = 0;
-    
-    rc = ble_store_util_bonded_peers(bonded_addrs, &num_bonded, 3);
-    
     if (is_pairing_mode) {
-        ESP_LOGI(TAG, "[BLE] Tryb parowania AKTYWNY. Rozgłaszanie otwarte!");
+        fields.flags |= BLE_HS_ADV_F_DISC_GEN;
+        fields.name = (uint8_t *)name;
+        fields.name_len = strlen(name);
+        fields.name_is_complete = 1;
+        adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
         adv_params.filter_policy = BLE_HCI_ADV_FILT_NONE;
-    } 
-    else if (rc == 0 && num_bonded > 0) {
-        ESP_LOGI(TAG, "[BLE] Znaleziono %d sparowanych urządzeń. Włączam WhiteList!", num_bonded);
-        ble_gap_wl_set(bonded_addrs, num_bonded);
-        adv_params.filter_policy = BLE_HCI_ADV_FILT_CONN; 
+        if (pairing_deadline_us != 0) {
+            int64_t left_us = pairing_deadline_us - esp_timer_get_time();
+            if (left_us <= 0) {
+                close_pairing_mode();
+                request_advertise();
+                return;
+            }
+            duration_ms = (int32_t)((left_us + 999) / 1000);
+        }
     } else {
-        ESP_LOGI(TAG, "[BLE] Brak sparowanych urządzeń. Rozgłaszanie otwarte.");
-        adv_params.filter_policy = BLE_HCI_ADV_FILT_NONE;
+      
+        rc = ble_gap_wl_set(bonded_addrs, num_bonded);
+        if (rc != 0) {
+            ESP_LOGE(TAG, "Błąd ustawienia WhiteList: %d", rc);
+            set_ui_state(BLE_UI_ERROR);
+            return;
+        }
+        adv_params.disc_mode = BLE_GAP_DISC_MODE_NON;
+        adv_params.filter_policy = BLE_HCI_ADV_FILT_BOTH;
+        rsp.name = (uint8_t *)name;
+        rsp.name_len = strlen(name);
+        rsp.name_is_complete = 1;
     }
 
-    rc = ble_gap_adv_start(ble_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_app_gap_event, NULL);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Błąd ble_gap_adv_start: %d", rc);
+    rc = ble_gap_adv_set_fields(&fields);
+    if (rc == 0) rc = ble_gap_adv_rsp_set_fields(&rsp);
+    if (rc == 0) {
+        rc = ble_gap_adv_start(ble_addr_type, NULL, duration_ms,
+                               &adv_params, ble_app_gap_event, NULL);
     }
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Błąd uruchomienia rozgłaszania: %d", rc);
+        set_ui_state(BLE_UI_ERROR);
+        return;
+    }
+    set_ui_state(is_pairing_mode ? BLE_UI_PAIRING : BLE_UI_WAITING);
+    ESP_LOGI(TAG, "BLE: %s (%d zapisanych bondów)",
+             is_pairing_mode ? "PAROWANIE" : "WHITELIST", num_bonded);
 }
 
-static int ble_app_gap_event(struct ble_gap_event *event, void *arg) {
+static int ble_app_gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
     switch (event->type) {
-case BLE_GAP_EVENT_CONNECT:
-            if (event->connect.status == 0) {
-                is_phone_connected = true;
-                active_conn_handle = event->connect.conn_handle;
-                ESP_LOGI(TAG, "[BLE] Nawiązano połączenie (conn_handle=%d). Żądam szyfrowania/identyfikacji...", active_conn_handle);
-
-                /*
-                 * Wywołujemy inicjalizację bezpieczeństwa bez względu na stan desc.sec_state.bonded.
-                 * Jeśli telefon używa zmiennego adresu MAC (RPA), to wywołanie zmusi NimBLE
-                 * do dopasowania klucza IRK z pamięci NVS i przywrócenia szyfrowania.
-                 */
-                int rc = ble_gap_security_initiate(active_conn_handle);
-                if (rc != 0) {
-                    ESP_LOGE(TAG, "[BLE] Błąd ble_gap_security_initiate: %d", rc);
-                }
-            } else {
-                ble_app_advertise();
-            }
+    case BLE_GAP_EVENT_CONNECT: {
+        if (event->connect.status != 0) {
+            request_advertise();
             break;
-        case BLE_GAP_EVENT_SUBSCRIBE:
-                    if (event->subscribe.attr_handle == gatt_data_char_val_handle) {
-                        is_notify_enabled = (event->subscribe.cur_notify != 0);
-                        ESP_LOGI(TAG, "[BLE] Subskrypcja notyfikacji zmieniona na: %d", is_notify_enabled);
-                    }
-                    break;
-        
+        }
+        uint16_t handle = event->connect.conn_handle;
+        atomic_store(&active_conn_handle, handle);
+        is_phone_connected = true; // dotychczasowe znaczenie: fizyczny link
+        atomic_store(&is_notify_enabled, false);
+        closing_link = false;
+        link_verified = false;
+        link_repairing = false;
+        link_was_bonded = false;
 
-        case BLE_GAP_EVENT_ENC_CHANGE:
-            if (event->enc_change.status == 0) {
-                ESP_LOGI(TAG, ">>> SZYFROWANIE AKTYWNE - Klucze z NVS zweryfikowane pomyślnie! <<<");
-            } else {
-                ESP_LOGE(TAG, "[BLE] Błąd szyfrowania (status=%d). Brak zgodnych kluczy NVS.", event->enc_change.status);
-            }
+        if (reset_pending || reset_failed || reset_done || pairing_expired()) {
+            if (pairing_expired()) close_pairing_mode();
+            disconnect_current_link();
             break;
-
-        case BLE_GAP_EVENT_REPEAT_PAIRING: {
-            /* Wywoływane gdy telefon skasował klucze, a ESP32 nadal je ma w NVS */
-            struct ble_gap_conn_desc desc;
-            if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-                ble_store_util_delete_peer(&desc.peer_id_addr);
-            }
-            return BLE_GAP_REPEAT_PAIRING_RETRY;
         }
 
-        case BLE_GAP_EVENT_DISCONNECT:
-            ESP_LOGI(TAG, "[BLE] Rozłączono.");
-            is_phone_connected = false;
-            is_notify_enabled = false;
-            active_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-            ble_app_advertise();
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(handle, &desc) != 0) {
+            disconnect_current_link();
             break;
+        }
+        link_was_bonded = peer_is_bonded(&desc.peer_id_addr);
+        if (!is_pairing_mode && !link_was_bonded) {
+            ESP_LOGW(TAG, "Odrzucono nieznany telefon poza parowaniem");
+            disconnect_current_link();
+            break;
+        }
+        int rc = ble_gap_security_initiate(handle);
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGE(TAG, "Błąd inicjalizacji szyfrowania: %d", rc);
+            disconnect_current_link();
+        }
+        break;
+    }
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if (event->subscribe.attr_handle == gatt_data_char_val_handle) {
+            atomic_store(&is_notify_enabled, event->subscribe.cur_notify != 0);
+        }
+        break;
 
-        default:
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+        if (event->enc_change.conn_handle != atomic_load(&active_conn_handle) ||
+            closing_link || reset_pending || reset_failed || reset_done) break;
+
+        struct ble_gap_conn_desc desc;
+        if (event->enc_change.status != 0 ||
+            ble_gap_conn_find(event->enc_change.conn_handle, &desc) != 0 ||
+            !desc.sec_state.encrypted || !desc.sec_state.bonded ||
+            !peer_is_bonded(&desc.peer_id_addr) || pairing_expired()) {
+            ESP_LOGW(TAG, "Brak prawidłowego szyfrowania lub zapisanego bondu");
+            if (pairing_expired()) close_pairing_mode();
+            disconnect_current_link();
             break;
+        }
+       
+        if (is_pairing_mode && pairing_deadline_us != 0 &&
+            link_was_bonded && !link_repairing) {
+            ESP_LOGI(TAG, "Parowanie otwarte: odłączam znany telefon");
+            disconnect_current_link();
+            break;
+        }
+        link_verified = true;
+        close_pairing_mode();
+        set_ui_state(BLE_UI_CONNECTED);
+        ESP_LOGI(TAG, "Telefon zweryfikowany; tryb parowania zamknięty");
+        break;
+    }
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+      
+        if (!is_pairing_mode || pairing_expired() || closing_link ||
+            reset_pending || reset_failed || reset_done) {
+            disconnect_current_link();
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0 &&
+            ble_store_util_delete_peer(&desc.peer_id_addr) == 0) {
+            link_repairing = true;
+            return BLE_GAP_REPEAT_PAIRING_RETRY;
+        }
+        disconnect_current_link();
+        return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    }
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        is_phone_connected = false;
+        atomic_store(&is_notify_enabled, false);
+        atomic_store(&active_conn_handle, BLE_HS_CONN_HANDLE_NONE);
+        link_verified = false;
+        closing_link = false;
+        link_was_bonded = false;
+        link_repairing = false;
+        ESP_LOGI(TAG, "Rozłączono telefon");
+        if (reset_pending) {
+            finish_reset();
+        } else if (!reset_failed && !reset_done) {
+            set_ui_state(BLE_UI_OFF);
+            request_advertise();
+        }
+        break;
+
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+      
+        if (pairing_expired()) close_pairing_mode();
+        if (!reset_pending && !reset_failed && !reset_done) request_advertise();
+        break;
+
+    default:
+        break;
     }
     return 0;
 }
@@ -274,7 +514,9 @@ static void ble_data_tx_task(void *pvParameters)
 
     while (1) {
         if (xQueueReceive(data_queue, &sensor_data, portMAX_DELAY)) {
-            if (is_phone_connected && is_notify_enabled && active_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            uint16_t handle = atomic_load(&active_conn_handle);
+            if (ble_get_ui_state() == BLE_UI_CONNECTED &&
+                atomic_load(&is_notify_enabled) && handle != BLE_HS_CONN_HANDLE_NONE) {
 
                 // ESP_LOGI(TAG, "[BLE TX] Wysyłam (%zu B) | Typ: %u | H3[%.2f, %.2f, %.2f] | IMU[%.2f, %.2f, %.2f] | GYRO[%.1f, %.1f, %.1f] | GPS[%.5f, %.5f, fix=%d] | BAT[%.2fV, %.0f%%]",
                 //          sizeof(global_data_t),
@@ -287,9 +529,9 @@ static void ble_data_tx_task(void *pvParameters)
 
                 struct os_mbuf *om = ble_hs_mbuf_from_flat(&sensor_data, sizeof(global_data_t));
                 if (om != NULL) {
-                    int rc = ble_gatts_notify_custom(active_conn_handle, gatt_data_char_val_handle, om);
+                    int rc = ble_gatts_notify_custom(handle, gatt_data_char_val_handle, om);
                     if (rc != 0) {
-                        os_mbuf_free_chain(om);
+                        ESP_LOGD(TAG, "Błąd notyfikacji BLE: %d", rc);
                     }
                 } else {
                     ESP_LOGE(TAG, "Brak pamięci mbuf dla powiadomienia BLE");
@@ -299,7 +541,7 @@ static void ble_data_tx_task(void *pvParameters)
     }
 }
 
-// Parsowanie komend i obsługa odtwarzania dzwonka
+// Parsowanie komend i obsluga odtwarzania dzwonka
 static bool process_ble_command(const char *cmd)
 {
     float f_val;
@@ -389,6 +631,10 @@ static int handle_config_read(struct ble_gatt_access_ctxt *ctxt)
 static int gatt_svr_chr_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    if (conn_handle != atomic_load(&active_conn_handle) ||
+        !link_verified || closing_link || reset_pending || reset_failed || reset_done) {
+        return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    }
     switch (ctxt->op) {
         case BLE_GATT_ACCESS_OP_READ_CHR:
             return handle_config_read(ctxt);
@@ -406,28 +652,135 @@ static int gatt_svr_chr_access(uint16_t conn_handle, uint16_t attr_handle,
     }
 }
 
-static void pairing_timer_cb(TimerHandle_t xTimer) {
-    ESP_LOGI(TAG, "Czas otwartego parowania (60s) minął. Zamykam Bluetooth.");
-    is_pairing_mode = false;
-
-    ble_gap_adv_stop();
-    ble_app_advertise();
+static bool arm_pairing_timer(void)
+{
+    int64_t left_us = pairing_deadline_us - esp_timer_get_time();
+    uint32_t left_ms = left_us > 0 ? (uint32_t)((left_us + 999) / 1000) : 1;
+    ble_npl_time_t ticks = ble_npl_time_ms_to_ticks32(left_ms);
+    if (ticks == 0) ticks = 1;
+    return ble_npl_callout_reset(&pairing_timer, ticks) == BLE_NPL_OK;
 }
 
-void ble_enable_pairing_mode(void) {
-    if (is_pairing_mode) return; 
+static void pairing_timer_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (!is_pairing_mode || pairing_deadline_us == 0 || reset_pending ||
+        reset_failed || reset_done) return;
+    if (!pairing_expired() && arm_pairing_timer()) return;
 
-    is_pairing_mode = true;
- 
-    ble_gap_adv_stop(); 
-    ble_app_advertise(); 
-
-    if (pairing_timer == NULL) {
-        pairing_timer = xTimerCreate("pair_timer", pdMS_TO_TICKS(60000), pdFALSE, (void *)0, pairing_timer_cb);
+    ESP_LOGI(TAG, "Okno parowania zakończone");
+    close_pairing_mode();
+    if (!stop_advertising()) return;
+    if (atomic_load(&active_conn_handle) != BLE_HS_CONN_HANDLE_NONE) {
+        if (!link_verified) {
+            set_ui_state(BLE_UI_OFF);
+            disconnect_current_link();
+        }
+    } else {
+        set_ui_state(BLE_UI_OFF);
+        request_advertise();
     }
-    xTimerStart(pairing_timer, 0);
 }
 
-static void ble_app_on_reset(int reason) {
+static void pairing_event_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (!atomic_load(&ble_ready) || reset_pending || reset_failed || reset_done) return;
+    is_pairing_mode = true;
+    pairing_deadline_us = esp_timer_get_time() + (int64_t)PAIRING_WINDOW_MS * 1000;
+    if (!arm_pairing_timer()) {
+        ESP_LOGE(TAG, "Nie udało się uruchomić timera parowania");
+        close_pairing_mode();
+        if (stop_advertising()) request_advertise();
+        return;
+    }
+    if (!stop_advertising()) return;
+    set_ui_state(BLE_UI_OFF);
+    if (atomic_load(&active_conn_handle) != BLE_HS_CONN_HANDLE_NONE) {
+        // Tylko jedno aktywne połączenie: zwolnij miejsce dla nowego telefonu.
+        disconnect_current_link();
+    } else {
+        request_advertise();
+    }
+}
+
+void ble_enable_pairing_mode(void)
+{
+    if (!atomic_load(&ble_ready)) {
+        ESP_LOGW(TAG, "BLE niegotowy; ponów krótkie naciśnięcie");
+        return;
+    }
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &pairing_event);
+}
+
+static void finish_reset(void)
+{
+  
+    if (!reset_pending || ble_gap_adv_active() ||
+        atomic_load(&active_conn_handle) != BLE_HS_CONN_HANDLE_NONE) return;
+
+    int rc = ble_store_clear();
+    if (rc == 0) {
+        ble_addr_t peers[MAX_BONDED_PEERS];
+        int count;
+        rc = get_bonded_peers(peers, &count);
+        if (rc == 0 && count != 0) rc = BLE_HS_EUNKNOWN;
+    }
+    reset_pending = false;
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Nie udało się wyczyścić magazynu BLE: %d", rc);
+        reset_failed = true;
+        set_ui_state(BLE_UI_ERROR);
+        return;
+    }
+   .
+    reset_done = true;
+    ESP_LOGI(TAG, "Magazyn parowań BLE wyczyszczony");
+    set_ui_state(BLE_UI_RESET_OK);
+}
+
+static void reset_event_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (!atomic_load(&ble_ready) || reset_pending || reset_done) return;
+    reset_failed = false;
+    reset_pending = true;
+    set_ui_state(BLE_UI_RESETTING);
+    close_pairing_mode();
+    if (!stop_advertising() || !disconnect_current_link()) {
+        reset_pending = false;
+        reset_failed = true;
+        set_ui_state(BLE_UI_ERROR);
+        return;
+    }
+   
+    finish_reset();
+}
+
+void ble_reset_pairing(void)
+{
+    if (!atomic_load(&ble_ready)) {
+        ESP_LOGW(TAG, "BLE niegotowy; ponów długie naciśnięcie");
+        return;
+    }
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &reset_event);
+}
+
+static void ble_app_on_reset(int reason)
+{
+    atomic_store(&ble_ready, false);
+    close_pairing_mode();
+    is_phone_connected = false;
+    atomic_store(&is_notify_enabled, false);
+    atomic_store(&active_conn_handle, BLE_HS_CONN_HANDLE_NONE);
+    link_verified = false;
+    closing_link = false;
+    link_was_bonded = false;
+    link_repairing = false;
+    if (reset_pending) {
+        reset_pending = false;
+        reset_failed = true;
+    }
+    if (!reset_done) set_ui_state(BLE_UI_ERROR);
     ESP_LOGE(TAG, "Reset stosu BLE, powód: %d", reason);
 }

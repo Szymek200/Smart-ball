@@ -39,7 +39,9 @@ extern QueueHandle_t gps_queue;
 
 void startGSM(void);
 void lte_sender_task(void *pvParameters);
-void startGSMtwo(void);
+void gsm_init(void);
+bool gsm_suspend(void);
+void gsm_resume(void);
 
 void sim7070_full_test(void);
 void gsm_uart_init(void);

@@ -25,6 +25,13 @@ object BleManager {
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     private val flightBuffer = mutableListOf<SampleData>()
+    private val hitBuffer = mutableListOf<SampleData>()
+    private var hitTrigger: SampleData? = null
+    private val hitLock = Any()
+    private var sampleSessionId: String? = null
+    private const val HIT_SAMPLE_MS = 30L // config_sensor_loop_ms in firmware
+    private const val MAX_HIT_SAMPLES = 201
+    private const val NORMAL_SAMPLE_MS = 150L // firmware sends every fifth sample
     private const val MAX_BUFFER_SIZE = 12000
     var onHitEventReceivedListener: ((HistoryEntry) -> Unit)? = null
 
@@ -226,6 +233,13 @@ object BleManager {
     }
 
     private fun clearLinkState() {
+        synchronized(hitLock) {
+            // Do not mix samples from different connections.
+            if (hitTrigger != null) Log.w(TAG, "BLE disconnect: incomplete HIT discarded")
+            hitBuffer.clear()
+            hitTrigger = null
+            flightBuffer.clear()
+        }
         configReady = false
         setupStarted = false
         initialConfigRead = true
@@ -465,6 +479,7 @@ object BleManager {
         val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
 
         try {
+            val receivedAt = System.currentTimeMillis()
             val packetType = buffer.get()
 
             val h3x = buffer.float; val h3y = buffer.float; val h3z = buffer.float
@@ -499,55 +514,110 @@ object BleManager {
                 )
             )
 
-            SessionManager.logSampleToCurrentSession(h3x, h3y, h3z, ax, ay, az, gx, gy, gz, lat, lon, fix)
-            onDataSampleReceivedListener?.invoke(h3x, h3y, h3z, ax, ay, az, gx, gy, gz)
+            onDataSampleReceivedListener?.invoke(h3x, h3y, h3z, ax * 1000f, ay * 1000f, az * 1000f, gx, gy, gz)
 
             onGpsDataUpdateMain?.invoke(lat, lon, fix)
             onGpsDataUpdateLocation?.invoke(lat, lon, fix)
 
-            val sample = SampleData(ax, ay, az, gx, gy, gz, System.currentTimeMillis(), false)
-
-            if (packetType == 0.toByte()) {
-                if (flightBuffer.size < MAX_BUFFER_SIZE) {
-                    flightBuffer.add(sample)
-                }
-            } else if (packetType == 1.toByte()) {
-                if (flightBuffer.isNotEmpty()) {
-                    val hangTimeS = MetricsCalculator.calculateHangTimeSeconds(flightBuffer)
-
-                    if (hangTimeS > 0.15f) {
-                        val maxSpinDps = flightBuffer.maxOfOrNull {
-                            kotlin.math.sqrt((it.gx * it.gx + it.gy * it.gy + it.gz * it.gz).toDouble()).toFloat()
-                        } ?: 0f
-
-                        val flightDurationMs = (hangTimeS * 1000).toLong()
-                        val flightEntry = HistoryEntry(
-                            type = EntryType.FLIGHT,
-                            date = java.util.Date(System.currentTimeMillis() - flightDurationMs),
-                            durationMs = flightDurationMs,
-                            samples = flightBuffer.toList(),
-                            peakValue = maxSpinDps
-                        )
-                        HistoryCacheManager.addEvent(flightEntry)
-                        onHitEventReceivedListener?.invoke(flightEntry)
+            // Firmware sends g; SampleData and MetricsCalculator use mg.
+            val type = packetType.toInt() and 0xFF
+            synchronized(hitLock) {
+                if (isConnected) {
+                    val ref = SessionManager.logSampleToCurrentSession(
+                        h3x, h3y, h3z, ax, ay, az, gx, gy, gz, lat, lon, fix,
+                        receivedAt, type
+                    )
+                    // A training boundary must not mix rows from different CSV files.
+                    if (sampleSessionId != ref.first) {
+                        hitBuffer.clear()
+                        hitTrigger = null
+                        flightBuffer.clear()
+                        sampleSessionId = ref.first
                     }
-                    flightBuffer.clear()
+                    val sample = SampleData(ax * 1000f, ay * 1000f, az * 1000f,
+                        gx, gy, gz, receivedAt, type == 0, ref.second, ref.first)
+                    processEventSample(type, sample)
                 }
-
-                val hitMagG = kotlin.math.sqrt((h3x * h3x + h3y * h3y + h3z * h3z).toDouble()).toFloat()
-                val hitEntry = HistoryEntry(
-                    type = EntryType.HIT,
-                    date = java.util.Date(),
-                    durationMs = 150,
-                    samples = listOf(sample),
-                    peakValue = hitMagG * 1000f
-                )
-                HistoryCacheManager.addEvent(hitEntry)
-                onHitEventReceivedListener?.invoke(hitEntry)
             }
         } catch (e: Exception) {
             Log.e("SMART_BALL", "BLE BŁĄD (${bytes.size} B): ${e.message}", e)
         }
+    }
+
+    // Called with hitLock held. PRE and POST are not separate events.
+    private fun processEventSample(type: Int, sample: SampleData) {
+        when (type) {
+            0 -> {
+                // Recover if the last POST packet was lost.
+                if (hitTrigger != null) finishHit(false) else hitBuffer.clear()
+                if (flightBuffer.size < MAX_BUFFER_SIZE) flightBuffer.add(sample)
+            }
+            2 -> {
+                // A new PRE block also terminates an unfinished previous event.
+                if (hitTrigger != null) finishHit(false)
+                if (hitBuffer.size < MAX_HIT_SAMPLES - 1) hitBuffer.add(sample)
+            }
+            1 -> {
+                if (hitTrigger != null) {
+                    Log.w(TAG, "Unexpected duplicate HIT marker; ignoring")
+                    return
+                }
+                finishFlight(sample.timestamp)
+                hitTrigger = sample
+                hitBuffer.add(sample)
+            }
+            3, 4 -> {
+                // Without the actual HIT marker, do not manufacture a shot.
+                if (hitTrigger == null) {
+                    hitBuffer.clear()
+                    return
+                }
+                if (hitBuffer.size < MAX_HIT_SAMPLES) hitBuffer.add(sample)
+                if (type == 4) finishHit(true)
+            }
+            else -> Log.w(TAG, "Unknown packet type: $type")
+        }
+    }
+
+    private fun finishFlight(hitTimestamp: Long) {
+        if (flightBuffer.isEmpty()) return
+        // Normal telemetry is downsampled by five in the supplied firmware.
+        val airCount = flightBuffer.count {
+            val mag = kotlin.math.sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble())
+            mag < MetricsCalculator.airThresholdMg
+        }
+        val flightDurationMs = airCount * NORMAL_SAMPLE_MS
+        if (flightDurationMs > 150L) {
+            val maxSpinDps = flightBuffer.maxOfOrNull {
+                kotlin.math.sqrt((it.gx * it.gx + it.gy * it.gy + it.gz * it.gz).toDouble()).toFloat()
+            } ?: 0f
+            val entry = HistoryEntry(EntryType.FLIGHT,
+                Date(hitTimestamp - flightDurationMs), flightDurationMs,
+                flightBuffer.toList(), maxSpinDps)
+            val saved = HistoryCacheManager.addEvent(entry)
+            onHitEventReceivedListener?.invoke(saved)
+        }
+        flightBuffer.clear()
+    }
+
+    private fun finishHit(endReceived: Boolean) {
+        val trigger = hitTrigger ?: return
+        val samples = hitBuffer.toList()
+        hitBuffer.clear()
+        hitTrigger = null
+        if (samples.isEmpty()) return
+        val peakMg = samples.maxOf {
+            kotlin.math.sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
+        }
+        // Approximate span of the recorded window, NOT actual contact time.
+        val durationMs = (samples.size - 1) * HIT_SAMPLE_MS
+        val entry = HistoryEntry(EntryType.HIT, Date(trigger.timestamp),
+            durationMs, samples, peakMg)
+        if (!endReceived || samples.size != MAX_HIT_SAMPLES) {
+            Log.w(TAG, "HIT window: ${samples.size}/$MAX_HIT_SAMPLES samples, end=$endReceived (short PRE or missing packets)")
+        }
+        val saved = HistoryCacheManager.addEvent(entry)
+        onHitEventReceivedListener?.invoke(saved)
     }
 
     fun applyMasterConfiguration(sharedPrefs: SharedPreferences) {

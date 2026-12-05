@@ -4,12 +4,21 @@
 #include "mqtt_client.h"
 #include "audio_player.h"
 #include <string.h>
+#include <stdatomic.h>
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 extern QueueHandle_t gps_queue;
 
 static const char *TAG = "modem_gsm";
 static esp_mqtt_client_handle_t mqtt_client = NULL;
-static bool is_mqtt_connected = false;
+static atomic_bool is_mqtt_connected = false;
+static esp_netif_t *gsm_netif = NULL;
+static esp_modem_dce_t *gsm_dce = NULL;
+static SemaphoreHandle_t gsm_mutex;
+static TaskHandle_t gsm_worker;
+static bool gsm_requested;
+static void gsm_cleanup_locked(void);
 
 // --- FUNKCJE MQTT ---
 
@@ -20,7 +29,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT Połączono z brokerem! Subskrybuję kanał komend...");
             is_mqtt_connected = true;
-            esp_mqtt_client_subscribe(mqtt_client, "esp32/device/audio", 0);
+            esp_mqtt_client_subscribe(event->client, "esp32/device/audio", 0);
             break;
             
         case MQTT_EVENT_DISCONNECTED:
@@ -48,13 +57,14 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     }
 }
 
-void start_mqtt_client(void) {
+static bool start_mqtt_client(void) {
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = "mqtt://broker.emqx.io:1883",
     };
     mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
-    esp_mqtt_client_register_event(mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    esp_mqtt_client_start(mqtt_client);
+    if (!mqtt_client) return false;
+    if (esp_mqtt_client_register_event(mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL) != ESP_OK) return false;
+    return esp_mqtt_client_start(mqtt_client) == ESP_OK;
 }
 
 // --- FUNKCJE POMOCNICZE AT ---
@@ -110,21 +120,8 @@ bool sim7070g_send_cmd_check(const char *cmd, const char *expected_resp, uint32_
 
 // --- GŁÓWNA INICJALIZACJA GSM ---
 
-void startGSMtwo(void) {
+static void startGSMtwo(void) {
 
-
-    gpio_config_t gsm_power_conf = {
-    .pin_bit_mask = (1ULL << GSM_POWER_PIN),
-    .mode = GPIO_MODE_OUTPUT,
-    .pull_up_en = GPIO_PULLUP_DISABLE,
-    .pull_down_en = GPIO_PULLDOWN_DISABLE,
-    .intr_type = GPIO_INTR_DISABLE
-    };
-
-    ESP_ERROR_CHECK(gpio_config(&gsm_power_conf));
-
-    // Włączenie zasilania GSM
-    gpio_set_level(GSM_POWER_PIN, 1);
 
     ESP_LOGI(TAG, "Oczekiwanie na uruchomienie modemu SIM7070G...");
     vTaskDelay(pdMS_TO_TICKS(2000)); 
@@ -141,9 +138,12 @@ void startGSMtwo(void) {
         .source_clk = UART_SCLK_APB
     };
 
-    uart_driver_install(UART_PORT_NUM, BUF_SIZE, 0, 0, NULL, 0);
-    uart_param_config(UART_PORT_NUM, &uart_config);
-    uart_set_pin(UART_PORT_NUM, MODEM_UART_TX_PIN, MODEM_UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (uart_driver_install(UART_PORT_NUM, BUF_SIZE, 0, 0, NULL, 0) != ESP_OK) goto fail;
+    if (uart_param_config(UART_PORT_NUM, &uart_config) != ESP_OK ||
+        uart_set_pin(UART_PORT_NUM, MODEM_UART_TX_PIN, MODEM_UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
+        uart_driver_delete(UART_PORT_NUM);
+        goto fail;
+    }
     
     // Zabezpieczenie przed stanami nieustalonymi po włączeniu zasilania (krzaczki)
     gpio_pullup_en(MODEM_UART_RX_PIN); 
@@ -234,12 +234,12 @@ if (sync_ok) {
         if(!network_ok) {
             ESP_LOGE(TAG, "Nie udało się połączyć z siecią. Przerywam.");
             uart_driver_delete(UART_PORT_NUM);
-            return;
+            goto fail;
         }
     } else {
         ESP_LOGE(TAG, "Brak komunikacji z modemem! Sprawdź piny RX/TX.");
         uart_driver_delete(UART_PORT_NUM);
-        return;
+        goto fail;
     }
 
     // 3. Twardy reset UART przed oddaniem go do esp_modem (PPP)
@@ -257,22 +257,108 @@ if (sync_ok) {
     dte_config.uart_config.baud_rate = 115200;
 
     esp_netif_config_t netif_ppp_config = ESP_NETIF_DEFAULT_PPP();
-    esp_netif_t *esp_netif = esp_netif_new(&netif_ppp_config);
+    gsm_netif = esp_netif_new(&netif_ppp_config);
+    if (!gsm_netif) goto fail;
     
     // Zmieniono wbudowany sterownik na uniwersalny SIM7070, który lepiej współgra z tą konfiguracją (zamiast SIM7000)
     esp_modem_dce_config_t dce_config = ESP_MODEM_DCE_DEFAULT_CONFIG("iot"); 
-    esp_modem_dce_t *dce = esp_modem_new_dev(ESP_MODEM_DCE_SIM7070, &dte_config, &dce_config, esp_netif);
+    gsm_dce = esp_modem_new_dev(ESP_MODEM_DCE_SIM7070, &dte_config, &dce_config, gsm_netif);
+    if (!gsm_dce) goto fail;
     
     ESP_LOGI(TAG, "Przełączanie modemu w tryb DATA (PPP)...");
-    esp_err_t err = esp_modem_set_mode(dce, ESP_MODEM_MODE_DATA);
+    esp_err_t err = esp_modem_set_mode(gsm_dce, ESP_MODEM_MODE_DATA);
     
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "Połączenie PPP zestawione! Uruchamiam klienta MQTT...");
         vTaskDelay(pdMS_TO_TICKS(3000));
-        start_mqtt_client();
+        if (!start_mqtt_client()) goto fail;
+        return;
     } else {
         ESP_LOGE(TAG, "Błąd negocjacji PPP: %s", esp_err_to_name(err));
     }
+fail:
+    gsm_cleanup_locked();
+}
+
+static void gsm_cleanup_locked(void)
+{
+    atomic_store(&is_mqtt_connected, false);
+    if (mqtt_client) {
+        esp_mqtt_client_stop(mqtt_client);
+        esp_mqtt_client_destroy(mqtt_client);
+        mqtt_client = NULL;
+    }
+    if (gsm_dce) {
+        esp_modem_set_mode(gsm_dce, ESP_MODEM_MODE_COMMAND);
+        esp_modem_destroy(gsm_dce);
+        gsm_dce = NULL;
+    }
+    if (gsm_netif) {
+        esp_netif_destroy(gsm_netif);
+        gsm_netif = NULL;
+    }
+    atomic_store(&is_mqtt_connected, false);
+    // High impedance: ograniczenie zasilania wstecznego przez UART.
+    gpio_config_t uart_off = {
+        .pin_bit_mask = (1ULL << MODEM_UART_TX_PIN) | (1ULL << MODEM_UART_RX_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    ESP_ERROR_CHECK(gpio_config(&uart_off));
+    ESP_ERROR_CHECK(gpio_set_level(GSM_POWER_PIN, 0));
+}
+
+static void gsm_worker_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(gsm_mutex, portMAX_DELAY);
+        if (gsm_requested && !gsm_dce) {
+            startGSMtwo();
+        }
+        xSemaphoreGive(gsm_mutex);
+    }
+}
+
+void gsm_init(void)
+{
+    gpio_config_t power = {
+        .pin_bit_mask = 1ULL << GSM_POWER_PIN,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    ESP_ERROR_CHECK(gpio_config(&power));
+    ESP_ERROR_CHECK(gpio_set_level(GSM_POWER_PIN, 0));
+    gsm_mutex = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(gsm_mutex ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(gsm_worker_task, "gsm_worker", 8192, NULL, 5,
+                               &gsm_worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+}
+
+bool gsm_suspend(void)
+{
+    // Nie usypiaj w trakcie inicjalizacji lub publikacji MQTT.
+    if (!gsm_mutex || xSemaphoreTake(gsm_mutex, 0) != pdTRUE) return false;
+    gsm_requested = false;
+    gsm_cleanup_locked();
+    ESP_ERROR_CHECK(gpio_hold_en(GSM_POWER_PIN));
+    xSemaphoreGive(gsm_mutex);
+    return true;
+}
+
+void gsm_resume(void)
+{
+    xSemaphoreTake(gsm_mutex, portMAX_DELAY);
+    ESP_ERROR_CHECK(gpio_hold_dis(GSM_POWER_PIN));
+    ESP_ERROR_CHECK(gpio_set_level(GSM_POWER_PIN, 1));
+    gsm_requested = true;
+    xSemaphoreGive(gsm_mutex);
+    xTaskNotifyGive(gsm_worker);
 }
 
 // --- TASK WYSYŁAJĄCY DANE LOKALIZACYJNE ---
@@ -284,7 +370,8 @@ void lte_sender_task(void *pvParameters)
 
     while (1)
     {
-        if (is_mqtt_connected && mqtt_client != NULL)
+        xSemaphoreTake(gsm_mutex, portMAX_DELAY);
+        if (atomic_load(&is_mqtt_connected) && mqtt_client != NULL)
         {
             float lat = 0.0f;
             float lon = 0.0f;
@@ -313,6 +400,7 @@ void lte_sender_task(void *pvParameters)
                      "Brak polaczenia MQTT. Oczekuje...");
         }
 
+        xSemaphoreGive(gsm_mutex);
         vTaskDelay(pdMS_TO_TICKS(4000));
     }
 }

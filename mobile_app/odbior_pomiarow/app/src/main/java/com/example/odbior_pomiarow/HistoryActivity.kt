@@ -1,7 +1,9 @@
 package com.example.odbior_pomiarow
 
 import android.content.Intent
+import android.app.AlertDialog
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -26,6 +28,10 @@ class HistoryActivity : AppCompatActivity() {
         // Odczytujemy paczkę (nazwę sesji), jeśli ekran wywołano z menedżera
         val sessionFolderName = intent.getStringExtra("SESSION_FOLDER_NAME")
 
+        val clearButton = findViewById<Button>(R.id.btnClearNonSessionHits)
+        clearButton.visibility = if (sessionFolderName == null) View.VISIBLE else View.GONE
+        clearButton.setOnClickListener { confirmClearNonSessionHits() }
+
         if (sessionFolderName == null) {
             // TRYB 1: Ekran wywołany z głównego menu - pokazujemy bieżącą pamięć RAM
             setupAdapter(HistoryCacheManager.history)
@@ -37,6 +43,19 @@ class HistoryActivity : AppCompatActivity() {
     }
 
     // Wyciągnęliśmy to do osobnej metody, żeby móc odświeżyć adapter po wczytaniu pliku
+    private fun confirmClearNonSessionHits() {
+        AlertDialog.Builder(this)
+            .setTitle("Usuń zderzenia spoza treningów")
+            .setMessage("Usunąć z pamięci RAM zderzenia niezwiązane z treningami? Loty i zapisane treningi pozostaną bez zmian.")
+            .setNegativeButton("Anuluj", null)
+            .setPositiveButton("Usuń") { _, _ ->
+                val removed = HistoryCacheManager.clearNonSessionHits()
+                setupAdapter(HistoryCacheManager.history)
+                Toast.makeText(this, "Usunięto zderzenia: $removed", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
     private fun setupAdapter(eventsToShow: List<HistoryEntry>) {
         val adapter = HistoryAdapter(eventsToShow) { clickedIndex ->
             // Pobieramy kliknięty element z przekazanej listy
@@ -63,17 +82,8 @@ class HistoryActivity : AppCompatActivity() {
                 return@launch
             }
 
-            val parsedEvents = mutableListOf<HistoryEntry>()
-            val gson = com.google.gson.Gson()
-
             try {
-                // Odczytujemy szybki i lekki plik JSONL (każda linia to jeden pełny obiekt)
-                eventsFile.forEachLine { line ->
-                    if (line.isNotBlank()) {
-                        val entry = gson.fromJson(line, HistoryEntry::class.java)
-                        parsedEvents.add(entry)
-                    }
-                }
+                val parsedEvents = SessionManager.loadSessionHistory(sessionFolder)
 
                 withContext(Dispatchers.Main) {
                     // Wczytujemy zdarzenia do pamięci i odświeżamy widok
@@ -83,7 +93,7 @@ class HistoryActivity : AppCompatActivity() {
 
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@HistoryActivity, "Błąd parsowania pliku metadanych", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@HistoryActivity, "Błąd odczytu zdarzeń lub próbek CSV", Toast.LENGTH_SHORT).show()
                 }
             }
         }

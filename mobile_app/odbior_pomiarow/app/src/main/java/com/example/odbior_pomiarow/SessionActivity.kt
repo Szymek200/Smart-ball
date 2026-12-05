@@ -163,7 +163,7 @@ class SessionActivity : AppCompatActivity() {
             }
 
             val btnShare = Button(this).apply {
-                text = "CSV"
+                text = "ZIP"
                 textSize = 11f
                 setBackgroundColor(Color.parseColor("#388E3C"))
                 setTextColor(Color.WHITE)

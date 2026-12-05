@@ -15,7 +15,7 @@ object MetricsCalculator {
     var airThresholdMg: Float = 300f // Próg wykrywania lotu (nieważkości)
     var minSpinThresholdDps: Float = 10.0f // Minimalny próg rotacji
 
-    const val SAMPLE_TIME_S = 0.010f // 10 ms = 100 Hz
+    const val SAMPLE_TIME_S = 0.030f // nominal firmware sampling period (HIT)
     const val GRAVITY_MS2 = 9.81f
 
     private const val PREFS_NAME = "SmartBall_Metrics_Prefs"
@@ -85,12 +85,12 @@ object MetricsCalculator {
         }
     }
 
-    fun calculateHangTimeSeconds(flightSamples: List<SampleData>): Float {
+    fun calculateHangTimeSeconds(flightSamples: List<SampleData>, sampleTimeS: Float = SAMPLE_TIME_S): Float {
         val airSamplesCount = flightSamples.count {
             val aMag = sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
             aMag < airThresholdMg // Konfigurowalny próg nieważkości
         }
-        return airSamplesCount * SAMPLE_TIME_S
+        return airSamplesCount * sampleTimeS
     }
 
     /**
@@ -202,7 +202,7 @@ object MetricsCalculator {
             val aMag = sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
             aMag > boundaryMg
         }
-        return activeSamples * 10L
+        return activeSamples * 30L
     }
 
     fun calculateSmashFactor(hitSamples: List<SampleData>, peakValueMg: Float): Float {
@@ -224,9 +224,13 @@ object MetricsCalculator {
         var totalEnergy = 0f
         history.forEach { entry ->
             if (entry.type == EntryType.HIT) {
-                val velocityKmH = calculateExitVelocityFromPacketKmH(entry.samples)
-                val velocityMS = velocityKmH / 3.6f
-                totalEnergy += 0.5f * ballMassKg * velocityMS.pow(2) // Użycie konfigurowalnej masy piłki
+                val stored = entry.statistics
+                totalEnergy += if (stored != null) {
+                    stored.energyJ ?: 0f
+                } else {
+                    val velocityMS = calculateExitVelocityFromPacketKmH(entry.samples) / 3.6f
+                    0.5f * ballMassKg * velocityMS.pow(2)
+                } // Użycie konfigurowalnej masy piłki
             }
         }
         return totalEnergy
@@ -242,5 +246,44 @@ object MetricsCalculator {
 
         val score = 100 - (stdDeviation / 1000f) * 4
         return score.coerceIn(0f, 100f).toInt()
+    }
+
+    // Snapshot the existing UI metrics at event creation.
+    fun calculateEventStatistics(entry: HistoryEntry): EventStatistics {
+        val samples = entry.samples
+        if (samples.isEmpty()) return EventStatistics()
+        fun finite(v: Float): Float? = v.takeIf { it.isFinite() }
+        val stats = if (entry.type == EntryType.HIT) {
+            val peakSample = samples.maxByOrNull {
+                it.ax * it.ax + it.ay * it.ay + it.az * it.az
+            }!!
+            val velocity = calculateExitVelocityFromPacketKmH(samples)
+            val angles = calculateImpactAngle(samples)
+            EventStatistics(
+                peakImpactG = finite(entry.peakValue / 1000f),
+                exitVelocityKmH = finite(velocity).takeIf { samples.size >= 5 },
+                contactTimeMs = calculateContactTimeMs(samples),
+                smashFactor = finite(calculateSmashFactor(samples, entry.peakValue)),
+                azimuthDeg = finite(angles.first),
+                elevationDeg = finite(angles.second),
+                energyJ = finite(0.5f * ballMassKg * (velocity / 3.6f).pow(2))
+                    .takeIf { samples.size >= 5 },
+                spinAtImpactRPM = finite(calculateSpinRPM(peakSample)),
+                maxSpinRPM = finite(samples.maxOf { calculateSpinRPM(it) }),
+                samplePeriodMs = 30
+            )
+        } else {
+            EventStatistics(
+                hangTimeSeconds = finite(calculateHangTimeSeconds(samples, 0.150f)),
+                averageSpinDps = finite(calculateAverageRotationDps(samples)),
+                averageSpinRPM = finite(calculateAverageRotationRPM(samples)),
+                maxSpinRPM = finite(entry.peakValue / 6f),
+                spinAxis = determineSpinAxisAndMagnus(samples),
+                samplePeriodMs = 150
+            )
+        }
+        return stats.copy(ballMassKg = finite(ballMassKg),
+            hitThresholdG = finite(hitThresholdG), airThresholdMg = finite(airThresholdMg),
+            minSpinThresholdDps = finite(minSpinThresholdDps))
     }
 }

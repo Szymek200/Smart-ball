@@ -10,7 +10,6 @@ import com.github.mikephil.charting.charts.LineChart
 import com.github.mikephil.charting.data.Entry
 import com.github.mikephil.charting.data.LineData
 import com.github.mikephil.charting.data.LineDataSet
-import java.util.Date
 import kotlin.math.sqrt
 
 class ShotDetailsActivity : AppCompatActivity() {
@@ -39,70 +38,50 @@ class ShotDetailsActivity : AppCompatActivity() {
         }
 
         val selectedSamples = historyEntry.samples
-        val peakValue = historyEntry.peakValue
         val entryType = historyEntry.type
 
         val tvHeader = findViewById<TextView>(R.id.tvDetailsHeader)
         val tvStats = findViewById<TextView>(R.id.tvDetailsMetrics)
         val chart = findViewById<LineChart>(R.id.detailsChart)
 
+        val statistics = historyEntry.statistics ?: MetricsCalculator.calculateEventStatistics(historyEntry)
+        fun fmt(value: Float?, digits: Int = 1): String =
+            value?.let { String.format("%.${digits}f", it) } ?: "brak danych"
+
         if (entryType == EntryType.HIT) {
 
-            val exitVelocity = MetricsCalculator.calculateExitVelocityFromPacketKmH(selectedSamples)
-            val contactTime = MetricsCalculator.calculateContactTimeMs(selectedSamples)
-            val smashFactor = MetricsCalculator.calculateSmashFactor(selectedSamples, peakValue)
-            val angles = MetricsCalculator.calculateImpactAngle(selectedSamples)
-
-            // Wyliczenie RPM dla piku zderzenia
-            val peakSample = selectedSamples.maxByOrNull { sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()) } ?: selectedSamples[0]
-            val spinAtImpactRPM = MetricsCalculator.calculateSpinRPM(peakSample)
-
-            // Energia kinetyczna tylko dla tego pojedynczego strzału
-            val tempHistory = listOf(HistoryEntry(EntryType.HIT, Date(), 0, selectedSamples, peakValue))
-            val energyJoules = MetricsCalculator.calculateTotalEnergyExpenditureJ(tempHistory)
-
-            tvHeader.text = String.format("ANALIZA STRZAŁU: %.2f G", peakValue / 1000f)
+            tvHeader.text = "ANALIZA STRZAŁU: ${fmt(statistics.peakImpactG, 2)} G"
             tvStats.text = """
-                💥 Szczytowe przeciążenie: ${String.format("%.2f", peakValue / 1000f)} G
-                ⚽ Prędkość początkowa: ${String.format("%.1f", exitVelocity)} km/h
-                ⏱️ Czas kontaktu z butem: $contactTime ms
-                💎 Wskaźnik czystości (Smash): ${String.format("%.2f", smashFactor)}
-                📐 Kąt uderzenia (Poziom / Azymut): ${String.format("%.1f", angles.first)}°
-                📈 Kąt uderzenia (Pion / Podbicie): ${String.format("%.1f", angles.second)}°
-                ⚡ Energia kinetyczna: ${String.format("%.1f", energyJoules)} J
+                💥 Szczytowe przeciążenie: ${fmt(statistics.peakImpactG, 2)} G
+                ⚽ Prędkość początkowa: ${fmt(statistics.exitVelocityKmH)} km/h
+                ⏱️ Czas kontaktu z butem: ${statistics.contactTimeMs ?: "brak danych"} ms
+                💎 Wskaźnik czystości (Smash): ${fmt(statistics.smashFactor, 2)}
+                📐 Kąt uderzenia (Poziom / Azymut): ${fmt(statistics.azimuthDeg)}°
+                📈 Kąt uderzenia (Pion / Podbicie): ${fmt(statistics.elevationDeg)}°
+                ⚡ Energia kinetyczna: ${fmt(statistics.energyJ)} J
                 --- EFEKT PO UDERZENIU ---
-                🔄 Rotacja w piku zderzenia: ${String.format("%.0f", spinAtImpactRPM)} RPM
+                🔄 Rotacja w piku zderzenia: ${fmt(statistics.spinAtImpactRPM, 0)} RPM
             """.trimIndent()
         } else {
-            val hangTime = MetricsCalculator.calculateHangTimeSeconds(selectedSamples)
-            val spinAxis = MetricsCalculator.determineSpinAxisAndMagnus(selectedSamples)
-
-            val avgRotationDps = MetricsCalculator.calculateAverageRotationDps(selectedSamples)
-            val avgRotationRPM = MetricsCalculator.calculateAverageRotationRPM(selectedSamples)
-
-            val initialVelocityIfAny = MetricsCalculator.calculateExitVelocityFromPacketKmH(selectedSamples)
-
             tvHeader.text = "ANALIZA FAZY LOTU PIŁKI"
             tvStats.text = """
-                ✈️ Czas zawieszenia (Hang Time): ${String.format("%.2f", hangTime)} sekundy
-                🔄 Średnia rotacja: ${String.format("%.0f", avgRotationRPM)} RPM (${String.format("%.1f", avgRotationDps)} dps)
-                🧭 Maksymalna rotacja: ${String.format("%.0f", peakValue / 6f)} RPM
-                🌀 Charakterystyka osi obrotu: $spinAxis
-                --- DODATKOWO ---
-                ⚽ Prędkość wybicia w tej ramce: ${String.format("%.1f", initialVelocityIfAny)} km/h
+                ✈️ Czas zawieszenia (Hang Time): ${fmt(statistics.hangTimeSeconds, 2)} sekundy
+                🔄 Średnia rotacja: ${fmt(statistics.averageSpinRPM, 0)} RPM (${fmt(statistics.averageSpinDps)} dps)
+                🧭 Maksymalna rotacja: ${fmt(statistics.maxSpinRPM, 0)} RPM
+                🌀 Charakterystyka osi obrotu: ${statistics.spinAxis ?: "brak danych"}
             """.trimIndent()
         }
 
-        drawCollisionChart(chart, selectedSamples)
+        drawCollisionChart(chart, selectedSamples, if (entryType == EntryType.HIT) 0.030f else 0.150f)
     }
 
-    private fun drawCollisionChart(lineChart: LineChart, samples: List<SampleData>) {
+    private fun drawCollisionChart(lineChart: LineChart, samples: List<SampleData>, sampleTimeS: Float) {
         if (samples.isEmpty()) return
         val accelEntries = mutableListOf<Entry>()
         val gyroEntries = mutableListOf<Entry>()
 
         samples.forEachIndexed { index, s ->
-            val x = index * 0.010f // Krok czasowy 10ms
+            val x = index * sampleTimeS // nominal sample period
             val aMag = sqrt((s.ax * s.ax + s.ay * s.ay + s.az * s.az).toDouble()).toFloat() / 1000f
             accelEntries.add(Entry(x, aMag))
             val gMag = sqrt((s.gx * s.gx + s.gy * s.gy + s.gz * s.gz).toDouble()).toFloat()

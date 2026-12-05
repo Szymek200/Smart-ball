@@ -109,7 +109,7 @@ gpio_set_level(CONVERTER_EN_PIN, 1);
 
     vTaskDelay(pdMS_TO_TICKS(300));
 
-    sensors_task_start();
+
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -117,7 +117,9 @@ gpio_set_level(CONVERTER_EN_PIN, 1);
     //Inicjalizacja sprzętowa modemu GSM (PPP + MQTT)
     ESP_LOGI(TAG, "---------------------------------");
     ESP_LOGI(TAG, "Uruchamianie modemu GSM i MQTT...");
-    startGSMtwo();
+    gsm_init();
+    gsm_resume();
+    sensors_task_start();
 
     // wysylanie lokalizacji poprzez gsm
     ESP_LOGI(TAG, "Tworzenie zadania lte_sender_task...");

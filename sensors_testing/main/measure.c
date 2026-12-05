@@ -1,5 +1,6 @@
 #include "measure.h"
-#include "normalize.h" 
+#include "normalize.h"
+#include "gsm.h" 
 
 #include <math.h> 
 #include <string.h> 
@@ -51,7 +52,7 @@ static int pre_hit_count = 0;
 static TaskHandle_t sensors_task_handle = NULL;
 
 // zmienne konfiguracyjne
-float crash_threshold_g = 4.5f;   // prog zderzenia
+float crash_threshold_g = 2.0f;   // prog zderzenia
 float config_wake_ths_g = 1.5f;   // prog wybudzenia 
 float config_sleep_ths_g = 1.1f; // prog uspiennia
 int config_idle_time_s = 60;      // Wymagany czas bezruchu w sekundach
@@ -242,7 +243,7 @@ void imu_set()
     // imu settings
     lsm6dsv16x_xl_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz);
     lsm6dsv16x_gy_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz);
-    lsm6dsv16x_xl_full_scale_set(&imu_ctx, LSM6DSV16X_2g);       
+    lsm6dsv16x_xl_full_scale_set(&imu_ctx, LSM6DSV16X_16g);       
     lsm6dsv16x_gy_full_scale_set(&imu_ctx, LSM6DSV16X_4000dps);
     lsm6dsv16x_sflp_data_rate_set(&imu_ctx, LSM6DSV16X_SFLP_120Hz);
     lsm6dsv16x_sflp_game_rotation_set(&imu_ctx, PROPERTY_ENABLE);
@@ -254,6 +255,8 @@ void imu_set()
 
 void sensors_set(bool GPS_on)
 {
+    ESP_LOGW(TAG, "SMARTBALL MEASURE V2.1");
+    ESP_LOGW(TAG, "BUILD: %s %s", __DATE__, __TIME__);
 
     ESP_LOGI(TAG, "Konfiguracja czujników");
     esp_err_t ret;
@@ -289,6 +292,14 @@ void sensors_enter_light_sleep(void)
         return;
     }
 
+    if (!gsm_suspend()) {
+        ESP_LOGI(TAG, "Sleep odroczony: GSM zajety");
+        return;
+    }
+    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) {
+        gsm_resume();
+        return;
+    }
     ESP_LOGI(TAG, "ZASILANIE: Przygotowanie peryferiów do uśpienia...");
 
     // wake up on H3LIS331DL
@@ -301,7 +312,9 @@ void sensors_enter_light_sleep(void)
     uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
 
     // going to sleep
-    esp_light_sleep_start(); 
+    esp_err_t sleep_err = esp_light_sleep_start();
+    gsm_resume();
+    if (sleep_err != ESP_OK) ESP_LOGW(TAG, "Light sleep: %s", esp_err_to_name(sleep_err)); 
 
     // =================================================================
     //         WAKE UP
@@ -360,9 +373,9 @@ imu_data imu_get(void)
             lsm6dsv16x_acceleration_raw_get(&imu_ctx, data_raw_xl);
 
             //mg
-            received_data.accel.x = lsm6dsv16x_from_fs2_to_mg(data_raw_xl[0]) / 1000.0f;
-            received_data.accel.y = lsm6dsv16x_from_fs2_to_mg(data_raw_xl[1]) / 1000.0f;
-            received_data.accel.z = lsm6dsv16x_from_fs2_to_mg(data_raw_xl[2]) / 1000.0f;
+            received_data.accel.x = lsm6dsv16x_from_fs16_to_mg(data_raw_xl[0]) / 1000.0f;
+            received_data.accel.y = lsm6dsv16x_from_fs16_to_mg(data_raw_xl[1]) / 1000.0f;
+            received_data.accel.z = lsm6dsv16x_from_fs16_to_mg(data_raw_xl[2]) / 1000.0f;
         }
 
         if (all_status.drdy_gy) {
@@ -440,7 +453,7 @@ static void process_inactivity_and_sleep(
         imu_z * imu_z
     );
 
-    float imu_delta_g = fabsf(imu_total_g - 1.0f);
+   
 
     loop_counter_1s++;
 
@@ -448,7 +461,7 @@ static void process_inactivity_and_sleep(
 
         loop_counter_1s = 0;
 
-        if (imu_delta_g < config_sleep_ths_g) {
+        if (imu_total_g < config_sleep_ths_g) {
 
             seconds_in_immobility++;
 
@@ -480,42 +493,61 @@ static void process_inactivity_and_sleep(
 }
 
 
+// Kolejka przechowuje kopie ramki; nie zmieniamy formatu BLE.
+static bool queue_hit_sample(const global_data_t *frame)
+{
+    TickType_t wait = pdMS_TO_TICKS(10);
+    if (wait == 0) wait = 1;
+    return data_queue != NULL &&
+           xQueueSend(data_queue, frame, wait) == pdTRUE;
+}
+
 static void handle_crash_event(global_data_t *current_frame, float impact_g)
 {
-    ESP_LOGW(TAG, "!!! DETEKCJA ZDERZENIA: Wykryto %2.2f G !!!", impact_g);
+    ESP_LOGW(TAG, "!!! DETEKCJA ZDERZENIA: Wykryto %.2f G !!!", impact_g);
 
     seconds_in_immobility = 0;
     loop_counter_1s = 0;
 
-    // 1. Opróżnienie bufora pre-hit (od najstarszej próbki)
+    int lost_pre = 0;
+    int lost_post = 0;
+
+    // 1. PRE-HIT: od najstarszej probki.
     int read_idx = (pre_hit_count < PRE_HIT_BUFFER_SIZE) ? 0 : pre_hit_index;
     for (int i = 0; i < pre_hit_count; i++) {
-        pre_hit_buffer[read_idx].packet_type = 1;
-        if (data_queue != NULL) {
-            xQueueSend(data_queue, &pre_hit_buffer[read_idx], pdMS_TO_TICKS(10));
-        }
+        global_data_t pre_frame = pre_hit_buffer[read_idx];
+        pre_frame.packet_type = PACKET_PRE_HIT;
+        if (!queue_hit_sample(&pre_frame)) lost_pre++;
         read_idx = (read_idx + 1) % PRE_HIT_BUFFER_SIZE;
     }
 
-    // 2. Wysłanie próbki uderzenia
-    current_frame->packet_type = 1;
-    if (data_queue != NULL) {
-        xQueueSend(data_queue, current_frame, pdMS_TO_TICKS(10));
-    }
+    // 2. Dokladnie jeden znacznik HIT na zdarzenie.
+    current_frame->packet_type = PACKET_HIT;
+    bool hit_queued = queue_hit_sample(current_frame);
 
-    // 3. Rejestracja i wysyłka próbek post-hit
+    // 3. POST-HIT: ostatnia probka jest rownoczesnie HIT_END.
+    bool end_queued = false;
     for (int i = 0; i < POST_HIT_SAMPLES; i++) {
         vTaskDelay(pdMS_TO_TICKS(config_sensor_loop_ms));
 
         global_data_t post_frame = convert_to_global_frame();
-        post_frame.packet_type = 1;
+        post_frame.packet_type = (i == POST_HIT_SAMPLES - 1)
+            ? PACKET_HIT_END : PACKET_POST_HIT;
 
-        if (data_queue != NULL) {
-            xQueueSend(data_queue, &post_frame, pdMS_TO_TICKS(10));
-        }
+        bool queued = queue_hit_sample(&post_frame);
+        if (!queued) lost_post++;
+        if (post_frame.packet_type == PACKET_HIT_END) end_queued = queued;
     }
 
-    // Reset stanu bufora kołowego
+    ESP_LOGI(TAG, "HIT QUEUE: PRE=%d/%d HIT=%d POST+END=%d/%d END=%d",
+             pre_hit_count - lost_pre, pre_hit_count, (int)hit_queued,
+             POST_HIT_SAMPLES - lost_post, POST_HIT_SAMPLES, (int)end_queued);
+
+    if (lost_pre || lost_post || !hit_queued) {
+        ESP_LOGW(TAG, "Utracone ramki HIT: PRE=%d HIT=%d POST+END=%d",
+                 lost_pre, !hit_queued, lost_post);
+    }
+
     pre_hit_index = 0;
     pre_hit_count = 0;
 }
@@ -568,10 +600,7 @@ static void sensors_reading_task(void *pvParameters)
 
         // Pobranie danych ze znormalizowanymi osiami
         global_data_t current_frame = convert_to_global_frame();
-        current_frame.packet_type = 0;
-
-        // 1. Sprawdzanie bezruchu i potencjalny sleep
-        process_inactivity_and_sleep(&current_frame, loops_per_second);
+        current_frame.packet_type = PACKET_NORMAL;
 
         // 2. Logowanie okresowe (co 3 sekundy)
         if (++log_counter_3s >= loops_per_3_seconds) {
@@ -580,17 +609,23 @@ static void sensors_reading_task(void *pvParameters)
         }
 
         // 3. Detekcja zderzenia
-        float h3_x = current_frame.accel_h3lis.x;
-        float h3_y = current_frame.accel_h3lis.y;
-        float h3_z = current_frame.accel_h3lis.z;
-        float h3_dynamic_g = sqrtf(h3_x * h3_x + h3_y * h3_y + h3_z * h3_z);
+       // Detekcja zderzenia na podstawie LSM6DSV16X
+        float imu_x = current_frame.accel_imu.x;
+        float imu_y = current_frame.accel_imu.y;
+        float imu_z = current_frame.accel_imu.z;
 
-        if (h3_dynamic_g > crash_threshold_g) {
-            handle_crash_event(&current_frame, h3_dynamic_g);
+        float imu_total_g = sqrtf(
+            imu_x * imu_x +
+            imu_y * imu_y +
+            imu_z * imu_z
+        );
+
+        if (imu_total_g >= crash_threshold_g) {
+            handle_crash_event(&current_frame, imu_total_g);
         } else {
             handle_normal_event(&current_frame);
+            process_inactivity_and_sleep(&current_frame, loops_per_second);
         }
-
         vTaskDelay(pdMS_TO_TICKS(config_sensor_loop_ms));
     }
 }

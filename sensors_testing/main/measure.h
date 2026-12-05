@@ -50,6 +50,15 @@ extern bool is_phone_connected;
 #define PRE_HIT_BUFFER_SIZE  100
 #define POST_HIT_SAMPLES     100
 
+// Typy pakietow BLE - zgodne z aplikacja Android.
+typedef enum {
+    PACKET_NORMAL   = 0,
+    PACKET_HIT      = 1,
+    PACKET_PRE_HIT  = 2,
+    PACKET_POST_HIT = 3,
+    PACKET_HIT_END  = 4
+} packet_type_t;
+
 // Struktury danych
 typedef struct __attribute__((packed)) {
     float x;
@@ -58,7 +67,7 @@ typedef struct __attribute__((packed)) {
 } vector3d_t; 
 
 typedef struct {
-    uint8_t packet_type; // 0: Lot/Normalny, 1: Zderzenie (Hit)
+    uint8_t packet_type; // wartosc packet_type_t; na BLE zawsze 1 bajt
     vector3d_t accel_h3lis;
     vector3d_t accel_imu;
     vector3d_t gyro;

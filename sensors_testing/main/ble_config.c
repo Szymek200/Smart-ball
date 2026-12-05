@@ -144,6 +144,9 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
 void ble_config_init(void) {
     int rc;
 
+    ESP_LOGW(TAG, "SMARTBALL MEASURE V2.1");
+    ESP_LOGW(TAG, "BUILD: %s %s", __DATE__, __TIME__);
+
     rc = nimble_port_init();
     if (rc != 0) {
         ESP_LOGE(TAG, "Błąd nimble_port_init: %d", rc);
@@ -508,36 +511,65 @@ static int ble_app_gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+// Ograniczenie tempa nadawania oraz ponawianie alokacji mbuf.
+#define BLE_TX_DELAY_MS 20
+#define BLE_TX_MAX_ATTEMPTS 10
+
+static bool ble_tx_link_ready(uint16_t handle)
+{
+    return handle != BLE_HS_CONN_HANDLE_NONE &&
+           handle == atomic_load(&active_conn_handle) &&
+           ble_get_ui_state() == BLE_UI_CONNECTED &&
+           atomic_load(&is_notify_enabled);
+}
+
 static void ble_data_tx_task(void *pvParameters)
 {
+    (void)pvParameters;
     global_data_t sensor_data;
+    TickType_t delay = pdMS_TO_TICKS(BLE_TX_DELAY_MS);
+    if (delay == 0) delay = 1;
 
     while (1) {
-        if (xQueueReceive(data_queue, &sensor_data, portMAX_DELAY)) {
-            uint16_t handle = atomic_load(&active_conn_handle);
-            if (ble_get_ui_state() == BLE_UI_CONNECTED &&
-                atomic_load(&is_notify_enabled) && handle != BLE_HS_CONN_HANDLE_NONE) {
-
-                // ESP_LOGI(TAG, "[BLE TX] Wysyłam (%zu B) | Typ: %u | H3[%.2f, %.2f, %.2f] | IMU[%.2f, %.2f, %.2f] | GYRO[%.1f, %.1f, %.1f] | GPS[%.5f, %.5f, fix=%d] | BAT[%.2fV, %.0f%%]",
-                //          sizeof(global_data_t),
-                //          sensor_data.packet_type,
-                //          sensor_data.accel_h3lis.x, sensor_data.accel_h3lis.y, sensor_data.accel_h3lis.z,
-                //          sensor_data.accel_imu.x, sensor_data.accel_imu.y, sensor_data.accel_imu.z,
-                //          sensor_data.gyro.x, sensor_data.gyro.y, sensor_data.gyro.z,
-                //          sensor_data.latitude, sensor_data.longitude, sensor_data.gps_fix,
-                //          sensor_data.battery_voltage, sensor_data.battery_percent);
-
-                struct os_mbuf *om = ble_hs_mbuf_from_flat(&sensor_data, sizeof(global_data_t));
-                if (om != NULL) {
-                    int rc = ble_gatts_notify_custom(handle, gatt_data_char_val_handle, om);
-                    if (rc != 0) {
-                        ESP_LOGD(TAG, "Błąd notyfikacji BLE: %d", rc);
-                    }
-                } else {
-                    ESP_LOGE(TAG, "Brak pamięci mbuf dla powiadomienia BLE");
-                }
-            }
+        if (xQueueReceive(data_queue, &sensor_data, portMAX_DELAY) != pdTRUE) {
+            continue;
         }
+
+        uint16_t handle = atomic_load(&active_conn_handle);
+        if (!ble_tx_link_ready(handle)) continue;
+
+        int rc = BLE_HS_ENOMEM;
+        for (int attempt = 0; attempt < BLE_TX_MAX_ATTEMPTS; attempt++) {
+            if (!ble_tx_link_ready(handle)) break;
+
+            struct os_mbuf *om =
+                ble_hs_mbuf_from_flat(&sensor_data, sizeof(sensor_data));
+
+            if (om != NULL) {
+                // NimBLE przejmuje mbuf niezaleznie od wyniku.
+                // Kolejna proba musi utworzyc nowy bufor.
+                rc = ble_gatts_notify_custom(handle, gatt_data_char_val_handle, om);
+                if (rc == 0) break;
+
+                if (rc != BLE_HS_ENOMEM &&
+                    rc != BLE_HS_EBUSY &&
+                    rc != BLE_HS_EAGAIN) {
+                    break;
+                }
+            } else {
+                rc = BLE_HS_ENOMEM;
+            }
+
+            vTaskDelay(delay);
+        }
+
+        if (rc != 0 && ble_tx_link_ready(handle)) {
+            ESP_LOGW(TAG, "BLE TX: utracono pakiet typu %u, rc=%d",
+                     (unsigned)sensor_data.packet_type, rc);
+        }
+
+        // Daj stosowi BLE czas na zwolnienie buforow.
+        vTaskDelay(delay);
     }
 }
 

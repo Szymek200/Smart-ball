@@ -21,6 +21,8 @@ extern int config_idle_time_s;
 extern float crash_threshold_g; 
 extern int config_sensor_loop_ms;
 extern bool config_enable_sleep; 
+void set_keep_awake(bool enabled);
+bool get_keep_awake(void);
 
 // Flagi stanu peryferiów
 extern bool is_gps_connected; 
@@ -37,6 +39,8 @@ extern bool is_phone_connected;
 
 // IMU LSM6DSV16X
 #define PIN_IMU_CS          40  
+#define PIN_IMU_INT1        39
+//#define PIN_IMU_INT2        38
 
 // GPS UART
 #define GPS_RX_PIN          6   // TX z modułu GPS -> RX w ESP32

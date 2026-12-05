@@ -607,6 +607,26 @@ static int handle_config_write(struct ble_gatt_access_ctxt *ctxt)
 
     ESP_LOGI(TAG, "[BLE] ODEBRANY TEKST: '%s'", rx_buffer);
 
+    // Obsluga blokady usypiania
+    if (strcmp(rx_buffer, "CMD:AWAKE:1") == 0) {
+
+        set_keep_awake(true);
+        ESP_LOGI(TAG, "[BLE] AWAKE ON");
+        return 0;
+    }
+
+    if (strcmp(rx_buffer, "CMD:AWAKE:0") == 0) {
+
+        set_keep_awake(false);
+        ESP_LOGI(TAG, "[BLE] AWAKE OFF");
+        return 0;
+    }
+
+    if (strncmp(rx_buffer, "CMD:AWAKE:", 10) == 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+
     bool should_save = process_ble_command(rx_buffer);
     if (should_save) {
         ESP_LOGI(TAG, "[BLE] Zapis konfiguracji do NVS...");
@@ -619,8 +639,13 @@ static int handle_config_write(struct ble_gatt_access_ctxt *ctxt)
 static int handle_config_read(struct ble_gatt_access_ctxt *ctxt)
 {
     char tx_buffer[128];
-    snprintf(tx_buffer, sizeof(tx_buffer), "CFG:%.2f:%.3f:%d:%.1f\n",
-             config_wake_ths_g, config_sleep_ths_g, config_idle_time_s, crash_threshold_g);
+    snprintf(tx_buffer, sizeof(tx_buffer),
+         "CFG:%.2f:%.3f:%d:%.1f:%d\n",
+         config_wake_ths_g,
+         config_sleep_ths_g,
+         config_idle_time_s,
+         crash_threshold_g,
+         get_keep_awake() ? 1 : 0);
 
     ESP_LOGI(TAG, "[BLE] Wysyłam konfigurację: %s", tx_buffer);
 
@@ -733,7 +758,7 @@ static void finish_reset(void)
         set_ui_state(BLE_UI_ERROR);
         return;
     }
-   .
+   
     reset_done = true;
     ESP_LOGI(TAG, "Magazyn parowań BLE wyczyszczony");
     set_ui_state(BLE_UI_RESET_OK);

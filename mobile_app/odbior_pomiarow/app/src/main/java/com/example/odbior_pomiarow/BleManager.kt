@@ -13,6 +13,8 @@ import android.content.SharedPreferences
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 
 @SuppressLint("MissingPermission")
 object BleManager {
@@ -48,26 +50,66 @@ object BleManager {
     var onBatteryDataUpdateSettings: ((voltage: Float, percent: Float) -> Unit)? = null
 
     private var bluetoothAdapter: BluetoothAdapter? = null
-    private var bluetoothGatt: BluetoothGatt? = null
+    @Volatile private var bluetoothGatt: BluetoothGatt? = null
 
-    var isConnected = false
+    @Volatile var isConnected = false
         private set
 
     var onDataReceivedListener: ((String) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean) -> Unit)? = null
+
+    // Wszystkie operacje GATT (CCCD, READ, WRITE) są serializowane na głównym wątku.
+    private val handler = Handler(Looper.getMainLooper())
+    private enum class OpKind { CCCD, READ, WRITE }
+    private class GattOp(
+        val kind: OpKind,
+        val command: String = "",
+        val done: (Boolean) -> Unit = {}
+    )
+    private val operations = ArrayDeque<GattOp>()
+    private var activeOp: GattOp? = null
+    @Volatile private var configReady = false
+    private var setupStarted = false
+    private var receiverRegistered = false
+    private var awakePending = false
+    private var lastDeviceAddress: String? = null
+    private var initialConfigRead = true
+
+    var manualAwake = false
+        private set
+    var awakeConfirmed: Boolean? = null
+        private set
+    var lastAwakeConfirmed: Boolean? = null
+        private set
+    var onAwakeStateChanged: (() -> Unit)? = null
+    val awakeReady: Boolean
+        get() = isConnected && configReady && awakeConfirmed != null && !awakePending
+
+    private fun notifyAwake() = onAwakeStateChanged?.invoke()
 
     fun init(context: Context) {
         val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bluetoothManager.adapter
         sharedPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context.applicationContext)
 
-        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        context.applicationContext.registerReceiver(bondStateReceiver, filter)
+        if (!receiverRegistered) {
+            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.applicationContext.registerReceiver(
+                    bondStateReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                context.applicationContext.registerReceiver(bondStateReceiver, filter)
+            }
+            receiverRegistered = true
+        }
     }
 
     private val bondStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
+                @Suppress("DEPRECATION")
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                if (device == null || device.address != bluetoothGatt?.device?.address) return
                 val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                 val prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
 
@@ -83,33 +125,138 @@ object BleManager {
     }
 
     private fun setupNotificationsAndRead(gatt: BluetoothGatt?) {
-        dataCharacteristic?.let { char ->
-            val notifyResult = gatt?.setCharacteristicNotification(char, true)
-            Log.d(TAG, "setCharacteristicNotification: $notifyResult")
-
-            val descriptor = char.getDescriptor(CCCD_UUID)
-            descriptor?.let { desc ->
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                    gatt?.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    gatt?.writeDescriptor(desc)
-                }
-                Log.i(TAG, "Wysłano zapis do deskryptora CCCD (0x2902)!")
-
-                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    Log.i(TAG, "Wysyłam automatyczne zapytanie o konfigurację...")
-                    readConfiguration()
-                }, 500)
-            }
+        if (gatt == null || gatt !== bluetoothGatt || !isConnected || setupStarted) return
+        val char = dataCharacteristic ?: return
+        if (!gatt.setCharacteristicNotification(char, true)) {
+            Log.e(TAG, "Nie można włączyć powiadomień BLE")
+            return
         }
+        if (char.getDescriptor(CCCD_UUID) == null) return
+        setupStarted = true
+        subscribeAndRead(gatt, 0)
+    }
+
+    private fun subscribeAndRead(gatt: BluetoothGatt, attempt: Int) {
+        if (gatt !== bluetoothGatt || !isConnected) return
+        enqueue(GattOp(OpKind.CCCD, done = { ok ->
+            if (ok) {
+                configReady = true
+                readInitialConfiguration(gatt, 0)
+            } else if (attempt < 3 && gatt === bluetoothGatt && isConnected) {
+                handler.postDelayed({ subscribeAndRead(gatt, attempt + 1) }, 500)
+            } else {
+                Log.e(TAG, "Nie udało się zapisać CCCD")
+            }
+        }))
+    }
+
+    private fun readInitialConfiguration(gatt: BluetoothGatt, attempt: Int) {
+        if (gatt !== bluetoothGatt || !isConnected) return
+        enqueue(GattOp(OpKind.READ, done = { ok ->
+            if (!ok && attempt < 3 && gatt === bluetoothGatt && isConnected) {
+                handler.postDelayed({ readInitialConfiguration(gatt, attempt + 1) }, 500)
+            }
+        }))
+    }
+
+    private fun enqueue(op: GattOp) {
+        operations.addLast(op)
+        pumpQueue()
+    }
+
+    private fun pumpQueue() {
+        if (activeOp != null || operations.isEmpty()) return
+        val gatt = bluetoothGatt ?: return
+        if (!isConnected) return
+        val op = operations.removeFirst()
+        activeOp = op
+        val accepted = try {
+            when (op.kind) {
+                OpKind.CCCD -> {
+                    val desc = dataCharacteristic?.getDescriptor(CCCD_UUID)
+                    if (desc == null) false
+                    else if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        @Suppress("DEPRECATION")
+                        gatt.writeDescriptor(desc)
+                    }
+                }
+                OpKind.READ -> configCharacteristic?.let { gatt.readCharacteristic(it) } ?: false
+                OpKind.WRITE -> {
+                    val char = configCharacteristic
+                    val bytes = op.command.toByteArray(Charsets.UTF_8)
+                    if (char == null) false
+                    else if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        gatt.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        @Suppress("DEPRECATION")
+                        char.value = bytes
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(char)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Operacja GATT nieudana", e)
+            false
+        }
+        if (!accepted) {
+            finishOp(false)
+            return
+        }
+        handler.postDelayed({
+            if (activeOp === op && bluetoothGatt === gatt) {
+                Log.e(TAG, "Timeout GATT: ${op.kind}; zamykam połączenie")
+                // Nie przechodzimy do następnego zapisu: spóźniony callback mógłby go potwierdzić.
+                disconnect()
+            }
+        }, 8000)
+    }
+
+    private fun finishOp(ok: Boolean) {
+        val op = activeOp ?: return
+        activeOp = null
+        if (!ok) Log.w(TAG, "GATT nie powiodło się: ${op.kind} ${op.command}")
+        op.done(ok)
+        pumpQueue()
+    }
+
+    private fun clearLinkState() {
+        configReady = false
+        setupStarted = false
+        initialConfigRead = true
+        configCharacteristic = null
+        dataCharacteristic = null
+        awakeConfirmed = null
+        val pending = ArrayList<GattOp>()
+        activeOp?.let { pending.add(it) }
+        activeOp = null
+        while (operations.isNotEmpty()) pending.add(operations.removeFirst())
+        pending.forEach { it.done(false) }
+        awakePending = false
+        notifyAwake()
     }
 
     fun startScanAndConnect(context: Context) {
+        bluetoothGatt?.let { existing ->
+            // Po utracie zasięgu użytkownik może dotknąć statusu BLE.
+            if (!isConnected) existing.connect()
+            return
+        }
         if (bluetoothAdapter == null || !bluetoothAdapter!!.isEnabled) {
             Log.e(TAG, "Bluetooth jest wyłączony lub niedostępny na tym urządzeniu!")
+            return
+        }
+
+        // Zapamiętany bond pozwala połączyć się również poza trybem publicznego parowania.
+        val knownAddress = sharedPrefs?.getString("SMARTBALL_DEVICE_ADDRESS", null)
+        val knownDevice = bluetoothAdapter?.bondedDevices?.firstOrNull { it.address == knownAddress }
+        if (knownDevice != null) {
+            connectToDevice(context.applicationContext, knownDevice)
             return
         }
 
@@ -133,7 +280,9 @@ object BleManager {
                     val device = result?.device ?: return
                     Log.i(TAG, "Znaleziono urządzenie: ${device.name} [${device.address}]")
                     scanner.stopScan(this)
-                    connectToDevice(context, device)
+                    handler.post {
+                        if (bluetoothGatt == null) connectToDevice(context.applicationContext, device)
+                    }
                 }
 
                 override fun onScanFailed(errorCode: Int) {
@@ -146,6 +295,11 @@ object BleManager {
     }
 
     private fun connectToDevice(context: Context, device: BluetoothDevice) {
+        if (lastDeviceAddress != device.address) {
+            manualAwake = false
+            lastAwakeConfirmed = null
+            lastDeviceAddress = device.address
+        }
         val autoConnect = device.bondState == BluetoothDevice.BOND_BONDED
 
         bluetoothGatt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
@@ -157,45 +311,43 @@ object BleManager {
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                Log.i(TAG, "Połączono bezautoryzacyjnie z GATT! Żądamy MTU 512...")
-                isConnected = true
-                onConnectionStateChanged?.invoke(true)
-                gatt?.requestMtu(512)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                Log.w(TAG, "Rozłączono z BLE!")
-                isConnected = false
-                configCharacteristic = null
-                dataCharacteristic = null
-                onConnectionStateChanged?.invoke(false)
+            handler.post {
+                if (gatt == null || gatt !== bluetoothGatt) return@post
+                if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    isConnected = true
+                    onConnectionStateChanged?.invoke(true)
+                    notifyAwake()
+                    if (!gatt.requestMtu(512)) gatt.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                    isConnected = false
+                    clearLinkState()
+                    onConnectionStateChanged?.invoke(false)
+                    // Zachowujemy GATT z autoConnect dla znanego urządzenia.
+                    if (gatt.device.bondState != BluetoothDevice.BOND_BONDED || status != BluetoothGatt.GATT_SUCCESS) {
+                        bluetoothGatt = null
+                        gatt.close()
+                    }
+                }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
-            Log.i(TAG, "MTU zmienione na: $mtu (status=$status). Rozpoczynam odkrywanie usług...")
-            gatt?.discoverServices()
+            handler.post {
+                if (gatt != null && gatt === bluetoothGatt && isConnected) gatt.discoverServices()
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
-            Log.i(TAG, "onServicesDiscovered wywołane ze statusem: $status")
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                val service = gatt?.getService(SERVICE_UUID)
-                if (service != null) {
-                    configCharacteristic = service.getCharacteristic(CONFIG_CHAR_UUID)
-                    dataCharacteristic = service.getCharacteristic(DATA_CHAR_UUID)
-
-                    val device = gatt.device
-                    if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                        Log.i(TAG, "Urządzenie sparowane. Odczekanie na przywrócenie szyfrowania z NVS...")
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            setupNotificationsAndRead(gatt)
-                        }, 300)
-                    } else if (device.bondState == BluetoothDevice.BOND_NONE) {
-                        Log.w(TAG, "Brak parowania! Wymuszam okienko systemowe...")
-                        device.createBond()
-                    }
-                } else {
-                    Log.e(TAG, "Nie znaleziono usługi o UUID: $SERVICE_UUID")
+            handler.post {
+                if (gatt == null || gatt !== bluetoothGatt || !isConnected || status != BluetoothGatt.GATT_SUCCESS) return@post
+                val service = gatt.getService(SERVICE_UUID) ?: return@post
+                configCharacteristic = service.getCharacteristic(CONFIG_CHAR_UUID)
+                dataCharacteristic = service.getCharacteristic(DATA_CHAR_UUID)
+                val device = gatt.device
+                if (device.bondState == BluetoothDevice.BOND_BONDED) {
+                    handler.postDelayed({ setupNotificationsAndRead(gatt) }, 300)
+                } else if (device.bondState == BluetoothDevice.BOND_NONE) {
+                    device.createBond()
                 }
             }
         }
@@ -203,6 +355,7 @@ object BleManager {
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(gatt: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?) {
             @Suppress("DEPRECATION")
+            if (gatt !== bluetoothGatt || !isConnected) return
             val bytes = characteristic?.value ?: return
             handleIncomingData(bytes)
         }
@@ -212,20 +365,70 @@ object BleManager {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            if (gatt !== bluetoothGatt || !isConnected) return
             handleIncomingData(value)
         }
 
-        override fun onCharacteristicRead(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int
-        ) {
-            if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == CONFIG_CHAR_UUID) {
-                val response = String(value)
-                Log.d(TAG, "Odebrano tekst konfiguracyjny (READ): $response")
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            handler.post {
+                if (gatt === bluetoothGatt && descriptor.uuid == CCCD_UUID && activeOp?.kind == OpKind.CCCD) {
+                    finishOp(status == BluetoothGatt.GATT_SUCCESS)
+                }
+            }
+        }
+
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            handler.post {
+                if (gatt === bluetoothGatt && characteristic.uuid == CONFIG_CHAR_UUID && activeOp?.kind == OpKind.WRITE) {
+                    finishOp(status == BluetoothGatt.GATT_SUCCESS)
+                }
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            handleConfigRead(gatt, characteristic, characteristic.value?.copyOf() ?: byteArrayOf(), status)
+        }
+
+        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            handleConfigRead(gatt, characteristic, value.copyOf(), status)
+        }
+    }
+
+    private fun handleConfigRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+        handler.post {
+            if (gatt !== bluetoothGatt || characteristic.uuid != CONFIG_CHAR_UUID || activeOp?.kind != OpKind.READ) return@post
+            val ok = status == BluetoothGatt.GATT_SUCCESS
+            val wasInitialRead = initialConfigRead
+            if (ok) {
+                val response = String(value, Charsets.UTF_8)
                 parseAndSaveConfiguration(response)
+                if (response.startsWith("CFG:")) {
+                    val awake = when (response.trim().split(":").getOrNull(5)) {
+                        "1" -> true
+                        "0" -> false
+                        else -> null
+                    }
+                    awakeConfirmed = awake
+                    if (awake != null) {
+                        lastAwakeConfirmed = awake
+                        sharedPrefs?.edit()?.putString("SMARTBALL_DEVICE_ADDRESS", gatt.device.address)?.apply()
+                        if (initialConfigRead) {
+                            // Po zakończeniu treningu offline nie wysyłamy automatycznie OFF.
+                            if (!SessionManager.isSessionActive) manualAwake = awake
+                            initialConfigRead = false
+                        }
+                    }
+                    notifyAwake()
+                }
                 onDataReceivedListener?.invoke(response)
+            }
+            finishOp(ok)
+            // Po restarcie piłki w trakcie treningu ponownie włącz ochronę.
+            if (ok && wasInitialRead && SessionManager.isSessionActive && awakeConfirmed == false && !awakePending) {
+                setAwake(true) { success ->
+                    if (!success) Log.e(TAG, "Nie przywrócono AWAKE po ponownym połączeniu")
+                }
             }
         }
     }
@@ -349,39 +552,77 @@ object BleManager {
 
     fun applyMasterConfiguration(sharedPrefs: SharedPreferences) {
         if (!isConnected) return
-
-        sharedPrefs.all.forEach { (key, value) ->
-            if (key.startsWith("ESP_")) {
-                val commandName = key.removePrefix("ESP_")
-                sendCommand("CMD:$commandName:$value")
-            }
+        // Tylko istniejące parametry sensora, nigdy AWAKE.
+        for (key in listOf("ESP_WAKE_THS", "ESP_SLEEP_THS", "ESP_IDLE_TIME", "ESP_HIT_THS")) {
+            val value = sharedPrefs.all[key] ?: continue
+            sendCommand("CMD:${key.removePrefix("ESP_")}:$value")
         }
     }
 
     fun readConfiguration() {
-        val char = configCharacteristic ?: return
-        bluetoothGatt?.readCharacteristic(char)
+        val gatt = bluetoothGatt ?: return
+        handler.post {
+            if (gatt === bluetoothGatt && isConnected && configReady) enqueue(GattOp(OpKind.READ))
+        }
     }
 
+    // Zachowuje dotychczasowe API: true oznacza przyjęcie do kolejki, nie ACK.
+    // Wywołania z LocationActivity mogą pochodzić z Dispatchers.IO.
     fun sendCommand(command: String): Boolean {
         val gatt = bluetoothGatt ?: return false
-        val char = configCharacteristic ?: return false
-        val bytes = command.toByteArray(Charsets.UTF_8)
+        if (!isConnected || !configReady || command.startsWith("CMD:AWAKE:")) return false
+        handler.post {
+            if (gatt === bluetoothGatt && isConnected && configReady) {
+                enqueue(GattOp(OpKind.WRITE, command))
+            }
+        }
+        return true
+    }
 
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            char.value = bytes
-            @Suppress("DEPRECATION")
-            gatt.writeCharacteristic(char)
+    // Wyłącznie ta funkcja steruje AWAKE. Sukces pochodzi z odpowiedzi GATT.
+    fun setAwake(enabled: Boolean, onResult: (Boolean) -> Unit = {}) {
+        if (!awakeReady || (!enabled && SessionManager.isSessionActive)) {
+            onResult(false)
+            return
+        }
+        awakePending = true
+        notifyAwake()
+        enqueue(GattOp(OpKind.WRITE, "CMD:AWAKE:${if (enabled) 1 else 0}") { ok ->
+            awakePending = false
+            awakeConfirmed = if (ok && isConnected) enabled else null
+            if (ok && isConnected) lastAwakeConfirmed = enabled
+            onResult(ok && isConnected)
+            notifyAwake()
+            if (!ok && isConnected && configReady) readConfiguration()
+        })
+    }
+
+    fun setManualAwake(enabled: Boolean, onResult: (Boolean) -> Unit = {}) {
+        if (SessionManager.isSessionActive) {
+            onResult(false)
+            return
+        }
+        setAwake(enabled) { ok ->
+            if (ok) manualAwake = enabled
+            onResult(ok)
+            notifyAwake()
         }
     }
 
     fun disconnect() {
-        bluetoothGatt?.disconnect()
-        bluetoothGatt?.close()
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { disconnect() }
+            return
+        }
+        val gatt = bluetoothGatt
         bluetoothGatt = null
         isConnected = false
+        clearLinkState()
+        try {
+            gatt?.disconnect()
+        } finally {
+            gatt?.close()
+            onConnectionStateChanged?.invoke(false)
+        }
     }
 }

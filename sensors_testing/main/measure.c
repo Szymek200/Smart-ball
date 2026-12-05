@@ -3,6 +3,7 @@
 
 #include <math.h> 
 #include <string.h> 
+#include <stdatomic.h>
 
 #include "h3lis331dl_reg.h"
 #include "lsm6dsv16x_reg.h"
@@ -51,8 +52,8 @@ static TaskHandle_t sensors_task_handle = NULL;
 
 // zmienne konfiguracyjne
 float crash_threshold_g = 4.5f;   // prog zderzenia
-float config_wake_ths_g = 1.2f;   // prog wybudzenia 
-float config_sleep_ths_g = 0.05f; // prog uspiennia
+float config_wake_ths_g = 1.5f;   // prog wybudzenia 
+float config_sleep_ths_g = 1.1f; // prog uspiennia
 int config_idle_time_s = 60;      // Wymagany czas bezruchu w sekundach
 
 //how often we measure sensors
@@ -74,6 +75,21 @@ void get_last_gps_data(float *lat, float *lon, bool *fix) {
     *lat = current_lat;
     *lon = current_lon;
     *fix = current_fix;
+}
+
+static atomic_bool keep_awake = false;
+
+void set_keep_awake(bool enabled)
+{
+    atomic_store(&keep_awake, enabled);
+
+    ESP_LOGI(TAG, "AWAKE: %s",
+             enabled ? "ON" : "OFF");
+}
+
+bool get_keep_awake(void)
+{
+    return atomic_load(&keep_awake);
 }
 
 static int32_t sensor_write(void *handle, uint8_t header, const uint8_t *bufp, uint16_t len)
@@ -266,6 +282,13 @@ void sensors_set(bool GPS_on)
 
 void sensors_enter_light_sleep(void)
 {
+
+    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) {
+
+        ESP_LOGI(TAG, "Sleep zablokowany");
+        return;
+    }
+
     ESP_LOGI(TAG, "ZASILANIE: Przygotowanie peryferiów do uśpienia...");
 
     // wake up on H3LIS331DL
@@ -392,40 +415,70 @@ imu_data imu_get(void)
     return received_data;
 }
 
-static void process_inactivity_and_sleep(const global_data_t *frame, int loops_per_second)
+
+static void process_inactivity_and_sleep(
+    const global_data_t *frame,
+    int loops_per_second)
 {
+    // Blokada usypiania
+    if (get_keep_awake() ||
+        is_phone_connected ||
+        !config_enable_sleep) {
+
+        seconds_in_immobility = 0;
+        loop_counter_1s = 0;
+        return;
+    }
+
     float imu_x = frame->accel_imu.x;
     float imu_y = frame->accel_imu.y;
     float imu_z = frame->accel_imu.z;
 
-    float imu_total_g = sqrtf(imu_x * imu_x + imu_y * imu_y + imu_z * imu_z);
+    float imu_total_g = sqrtf(
+        imu_x * imu_x +
+        imu_y * imu_y +
+        imu_z * imu_z
+    );
+
     float imu_delta_g = fabsf(imu_total_g - 1.0f);
 
     loop_counter_1s++;
 
     if (loop_counter_1s >= loops_per_second) {
+
         loop_counter_1s = 0;
 
         if (imu_delta_g < config_sleep_ths_g) {
+
             seconds_in_immobility++;
-            ESP_LOGI(TAG, "Czas w bezruchu: %d / %d s", seconds_in_immobility, config_idle_time_s);
+
+            ESP_LOGI(TAG,
+                "Czas w bezruchu: %d / %d s",
+                seconds_in_immobility,
+                config_idle_time_s);
+
         } else {
             seconds_in_immobility = 0;
         }
     }
 
     if (seconds_in_immobility >= config_idle_time_s) {
-        if (config_enable_sleep && !is_phone_connected) {
-            ESP_LOGW(TAG, "!!! BRAK RUCHU (%d s) I BRAK POŁĄCZENIA Z TELEFONEM -> LIGHT SLEEP !!!", config_idle_time_s);
+
+        if (config_enable_sleep &&
+            !is_phone_connected &&
+            !get_keep_awake()) {
+
+            ESP_LOGW(TAG,
+                "BRAK RUCHU I BRAK BLE -> LIGHT SLEEP");
+
             sensors_enter_light_sleep();
-            seconds_in_immobility = 0;
-            loop_counter_1s = 0;
-        } else if (is_phone_connected) {
-            seconds_in_immobility = 0;
-            ESP_LOGI(TAG, "Telefon podłączony – pomijam uśpienie.");
         }
+
+        seconds_in_immobility = 0;
+        loop_counter_1s = 0;
     }
 }
+
 
 static void handle_crash_event(global_data_t *current_frame, float impact_g)
 {
@@ -557,7 +610,7 @@ void sensors_task_start(void)
 
 void log_global_data(const global_data_t *data)
 {
-
+    return;
 
     if (data == NULL) {
         ESP_LOGE(TAG, "log_global_data: Wskaźnik do danych jest NULL!");

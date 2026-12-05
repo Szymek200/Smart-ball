@@ -14,6 +14,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -43,6 +44,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusTextView: TextView
     private lateinit var connectionStatusTextView: TextView
+    private lateinit var switchKeepAwake: SwitchCompat
+    private lateinit var tvAwakeStatus: TextView
+    private var updatingAwakeSwitch = false
     private lateinit var btnOpenLastShot: Button
 
     private lateinit var tvSessionShots: TextView
@@ -109,6 +113,10 @@ class MainActivity : AppCompatActivity() {
         initializeViews()
 
         BleManager.init(this)
+        BleManager.onAwakeStateChanged = {
+            runOnUiThread { if (!isDestroyed) updateAwakeSwitch() }
+        }
+        updateAwakeSwitch()
         BleManager.onConnectionStateChanged = { isConnected ->
             runOnUiThread {
                 if (isConnected) {
@@ -118,6 +126,7 @@ class MainActivity : AppCompatActivity() {
                     connectionStatusTextView.text = "Status: Rozłączono BLE"
                     connectionStatusTextView.setBackgroundColor(Color.parseColor("#FFB3B3"))
                 }
+                updateAwakeSwitch()
             }
         }
 
@@ -247,6 +256,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateAwakeSwitch()
 
         // 1. Natychmiastowe odświeżenie GPS z pamięci BleManager po powrocie do menu głównego
         if (BleManager.isConnected && (BleManager.latestLat != 0.0f || BleManager.latestLon != 0.0f)) {
@@ -315,6 +325,32 @@ class MainActivity : AppCompatActivity() {
 
         statusTextView = findViewById(R.id.statusTextView)
         connectionStatusTextView = findViewById(R.id.connectionStatusTextView)
+        switchKeepAwake = findViewById(R.id.switchKeepAwake)
+        tvAwakeStatus = findViewById(R.id.tvAwakeStatus)
+        switchKeepAwake.setOnCheckedChangeListener { _, checked ->
+            if (!updatingAwakeSwitch) {
+                BleManager.setManualAwake(checked) { success ->
+                    if (isDestroyed) return@setManualAwake
+                    Toast.makeText(this,
+                        if (success) {
+                            if (checked) "Ochrona GPS/GSM włączona" else "Automatyczne usypianie dozwolone"
+                        } else "Nie potwierdzono zmiany AWAKE",
+                        Toast.LENGTH_SHORT).show()
+                    updateAwakeSwitch()
+                }
+            }
+        }
+        connectionStatusTextView.setOnClickListener {
+            if (!BleManager.isConnected) checkAndRequestBlePermissions()
+            else if (BleManager.awakeConfirmed == null) BleManager.readConfiguration()
+            else if (SessionManager.isSessionActive && BleManager.awakeConfirmed == false) {
+                BleManager.setAwake(true) { ok ->
+                    if (!isDestroyed) Toast.makeText(this,
+                        if (ok) "Przywrócono ochronę treningu" else "Nie potwierdzono ochrony",
+                        Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
 
         btnOpenLastShot = findViewById(R.id.btnOpenLastShot)
         btnOpenLastShot.setOnClickListener {
@@ -349,6 +385,36 @@ class MainActivity : AppCompatActivity() {
         gpsLon = findViewById(R.id.gpsLon)
         gpsFix = findViewById(R.id.gpsFix)
 
+    }
+
+    private fun updateAwakeSwitch() {
+        val confirmed = BleManager.awakeConfirmed
+        val training = SessionManager.isSessionActive
+        updatingAwakeSwitch = true
+        switchKeepAwake.isChecked = confirmed ?: BleManager.lastAwakeConfirmed ?: false
+        switchKeepAwake.isEnabled = BleManager.awakeReady && !training
+        switchKeepAwake.text = if (training) "AWAKE (trening)" else "AWAKE"
+        updatingAwakeSwitch = false
+
+        tvAwakeStatus.text = when {
+            !BleManager.isConnected -> when (BleManager.lastAwakeConfirmed) {
+                true -> "Ostatnio AWAKE ON • brak BLE, stan bieżący nieznany"
+                false -> "Ostatnio AWAKE OFF • brak BLE, stan bieżący nieznany"
+                null -> "Brak BLE • stan AWAKE nieznany"
+            }
+            confirmed == null -> "Oczekiwanie na stan AWAKE z ESP32"
+            !BleManager.awakeReady -> "Oczekiwanie na potwierdzenie AWAKE"
+            training && !confirmed -> "UWAGA: trening bez potwierdzonej ochrony!"
+            confirmed && training -> "Trening: ochrona GPS/GSM aktywna"
+            confirmed -> "Ochrona GPS/GSM aktywna po utracie BLE"
+            else -> "Automatyczne usypianie po utracie BLE i bezruchu"
+        }
+        tvAwakeStatus.setTextColor(when {
+            !BleManager.isConnected || confirmed == null || !BleManager.awakeReady -> Color.DKGRAY
+            training && !confirmed -> Color.parseColor("#B71C1C")
+            confirmed -> Color.parseColor("#1B5E20")
+            else -> Color.DKGRAY
+        })
     }
 
     private fun checkAndRequestBlePermissions() {
@@ -387,6 +453,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        BleManager.onAwakeStateChanged = null
         try {
             BleManager.disconnect()
         } catch (e: Exception) {

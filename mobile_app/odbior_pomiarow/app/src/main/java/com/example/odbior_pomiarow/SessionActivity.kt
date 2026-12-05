@@ -32,23 +32,56 @@ class SessionActivity : AppCompatActivity() {
 
         btnToggleSession.setOnClickListener {
             if (SessionManager.isSessionActive) {
+                // Zakończenie lokalnej sesji jest możliwe również bez BLE.
                 SessionManager.stopCurrentSession()
-                Toast.makeText(this, "Zakończono sesję treningową!", Toast.LENGTH_SHORT).show()
+                updateSessionUIState()
+                refreshSessionsList()
+                if (BleManager.manualAwake) {
+                    Toast.makeText(this, "Trening zakończony. Ręczna ochrona pozostaje włączona.", Toast.LENGTH_LONG).show()
+                } else {
+                    btnToggleSession.isEnabled = false
+                    BleManager.setAwake(false) { ok ->
+                        if (!isDestroyed) {
+                            btnToggleSession.isEnabled = true
+                            Toast.makeText(this, if (ok) "Trening zakończony. AWAKE OFF" else
+                                "Trening zakończony. Nie potwierdzono AWAKE OFF. Połącz się i wyłącz ochronę ręcznie.",
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
             } else {
+                if (!BleManager.awakeReady) {
+                    Toast.makeText(this, "Połącz się z piłką i poczekaj na odczyt AWAKE", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
                 val name = etSessionName.text.toString().trim().ifEmpty { "Trening" }
-
-                // 1. Pobieramy wszystkie preferencje
-                val sharedPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this)
-
-                // 2. Automatyczna synchronizacja: BleManager sam znajdzie klucze "ESP_" i wyśle je do piłki
-                BleManager.applyMasterConfiguration(sharedPrefs)
-
-                // 3. Startujemy sesję (metadane zapiszą się same)
-                val folder = SessionManager.startNewSession(this, name)
-                Toast.makeText(this, "Zaktualizowano ESP i rozpoczęto: $folder", Toast.LENGTH_SHORT).show()
+                val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                btnToggleSession.isEnabled = false
+                // Najpierw potwierdzenie z ESP32, dopiero potem start treningu.
+                BleManager.setAwake(true) { ok ->
+                    if (isDestroyed || isFinishing) {
+                        if (ok && !BleManager.manualAwake) BleManager.setAwake(false)
+                        return@setAwake
+                    }
+                    btnToggleSession.isEnabled = true
+                    if (!ok) {
+                        Toast.makeText(this, "Nie potwierdzono ochrony GPS/GSM. Trening nie został rozpoczęty.", Toast.LENGTH_LONG).show()
+                        return@setAwake
+                    }
+                    try {
+                        val folder = SessionManager.startNewSession(this, name)
+                        // Parametry są kolejkowane po potwierdzonym AWAKE.
+                        BleManager.applyMasterConfiguration(prefs)
+                        Toast.makeText(this, "Rozpoczęto: $folder. AWAKE ON", Toast.LENGTH_SHORT).show()
+                    } catch (e: Exception) {
+                        SessionManager.stopCurrentSession()
+                        if (!BleManager.manualAwake) BleManager.setAwake(false)
+                        Toast.makeText(this, "Błąd zapisu sesji: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                    updateSessionUIState()
+                    refreshSessionsList()
+                }
             }
-            updateSessionUIState()
-            refreshSessionsList()
         }
 
         refreshSessionsList()

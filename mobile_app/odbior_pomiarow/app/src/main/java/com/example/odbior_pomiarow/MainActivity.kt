@@ -27,6 +27,7 @@ import com.github.mikephil.charting.data.LineDataSet
 import com.github.mikephil.charting.listener.ChartTouchListener
 import com.github.mikephil.charting.listener.OnChartGestureListener
 import java.util.*
+import java.util.concurrent.Executors
 import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity() {
@@ -39,6 +40,10 @@ class MainActivity : AppCompatActivity() {
     private var chartSampleCount = 0f
     private var appliedClearVersion = HistoryCacheManager.nonSessionClearVersion
     private val MAX_VISIBLE_SAMPLES = 200
+    private val statisticsWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "SmartBall-UI-Statistics")
+    }
+    private var statisticsRequest = 0L
 
     private var isSyncingCharts = false
 
@@ -80,6 +85,7 @@ class MainActivity : AppCompatActivity() {
 
         BleManager.onDataSampleReceivedListener = { h3x, h3y, h3z, ax, ay, az, gx, gy, gz ->
             runOnUiThread {
+                applyHistoryClearIfNeeded()
                 addSampleToChart(h3x, h3y, h3z, ax, ay, az, gx, gy, gz)
 
                 h3AccelX.text = String.format("X: %.2f G", h3x)
@@ -271,6 +277,7 @@ class MainActivity : AppCompatActivity() {
             chart.fitScreen()
             chart.invalidate()
         }
+        updateSessionStatistics()
     }
 
     override fun onResume() {
@@ -300,6 +307,7 @@ class MainActivity : AppCompatActivity() {
 
         BleManager.onDataSampleReceivedListener = { h3x, h3y, h3z, ax, ay, az, gx, gy, gz ->
             runOnUiThread {
+                applyHistoryClearIfNeeded()
                 addSampleToChart(h3x, h3y, h3z, ax, ay, az, gx, gy, gz)
 
                 h3AccelX.text = String.format("X: %.2f G", h3x)
@@ -473,6 +481,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        statisticsWorker.shutdownNow()
+        BleManager.onHitEventReceivedListener = null
         BleManager.onAwakeStateChanged = null
         try {
             BleManager.disconnect()
@@ -483,18 +493,20 @@ class MainActivity : AppCompatActivity() {
 
 
     private fun updateSessionStatistics() {
-        val history = HistoryCacheManager.history
-        val hits = history.filter { it.type == EntryType.HIT }
-
-
-        tvSessionShots.text = "Uderzenia: ${hits.size}"
-
-
-        val energy = MetricsCalculator.calculateTotalEnergyExpenditureJ(history)
-        tvSessionEnergy.text = "Energia: ${String.format("%.1f", energy)} J"
-
-
-        val consistency = MetricsCalculator.calculateConsistencyScore(history)
-        tvSessionConsistency.text = "Powtarzalność: $consistency%"
+        if (isDestroyed || statisticsWorker.isShutdown) return
+        val request = ++statisticsRequest
+        statisticsWorker.execute {
+            val history = HistoryCacheManager.history
+            val hits = history.count { it.type == EntryType.HIT }
+            val energy = MetricsCalculator.calculateTotalEnergyExpenditureJ(history)
+            val consistency = MetricsCalculator.calculateConsistencyScore(history)
+            runOnUiThread {
+                if (!isDestroyed && request == statisticsRequest) {
+                    tvSessionShots.text = "Uderzenia: $hits"
+                    tvSessionEnergy.text = "Energia: ${String.format("%.1f", energy)} J"
+                    tvSessionConsistency.text = "Powtarzalność: $consistency%"
+                }
+            }
+        }
     }
 }

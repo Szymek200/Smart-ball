@@ -31,21 +31,31 @@ class SessionActivity : AppCompatActivity() {
         updateSessionUIState()
 
         btnToggleSession.setOnClickListener {
+            if (BleManager.sessionTransitionPending) {
+                Toast.makeText(this, "Trwa zapis treningu", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             if (SessionManager.isSessionActive) {
-                // Zakończenie lokalnej sesji jest możliwe również bez BLE.
-                SessionManager.stopCurrentSession()
-                updateSessionUIState()
-                refreshSessionsList()
-                if (BleManager.manualAwake) {
-                    Toast.makeText(this, "Trening zakończony. Ręczna ochrona pozostaje włączona.", Toast.LENGTH_LONG).show()
-                } else {
-                    btnToggleSession.isEnabled = false
-                    BleManager.setAwake(false) { ok ->
-                        if (!isDestroyed) {
+                btnToggleSession.isEnabled = false
+                btnToggleSession.text = "ZAPISYWANIE TRENINGU..."
+                BleManager.stopSessionAsync {
+                    // Session files and statistics are now closed. BLE commands stay on main.
+                    if (!isDestroyed && !isFinishing) {
+                        updateSessionUIState()
+                        refreshSessionsList()
+                    }
+                    if (BleManager.manualAwake) {
+                        if (!isDestroyed && !isFinishing) {
                             btnToggleSession.isEnabled = true
-                            Toast.makeText(this, if (ok) "Trening zakończony. AWAKE OFF" else
-                                "Trening zakończony. Nie potwierdzono AWAKE OFF. Połącz się i wyłącz ochronę ręcznie.",
-                                Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, "Trening zakończony. Ręczna ochrona pozostaje włączona.", Toast.LENGTH_LONG).show()
+                        }
+                    } else {
+                        BleManager.setAwake(false) { ok ->
+                            if (!isDestroyed && !isFinishing) {
+                                btnToggleSession.isEnabled = true
+                                Toast.makeText(this, if (ok) "Trening zakończony. AWAKE OFF" else
+                                    "Trening zakończony. Nie potwierdzono AWAKE OFF.", Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 }
@@ -57,33 +67,44 @@ class SessionActivity : AppCompatActivity() {
                 val name = etSessionName.text.toString().trim().ifEmpty { "Trening" }
                 val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
                 btnToggleSession.isEnabled = false
-                // Najpierw potwierdzenie z ESP32, dopiero potem start treningu.
                 BleManager.setAwake(true) { ok ->
                     if (isDestroyed || isFinishing) {
                         if (ok && !BleManager.manualAwake) BleManager.setAwake(false)
                         return@setAwake
                     }
-                    btnToggleSession.isEnabled = true
                     if (!ok) {
+                        btnToggleSession.isEnabled = true
                         Toast.makeText(this, "Nie potwierdzono ochrony GPS/GSM. Trening nie został rozpoczęty.", Toast.LENGTH_LONG).show()
                         return@setAwake
                     }
-                    try {
-                        val folder = SessionManager.startNewSession(this, name)
-                        // Parametry są kolejkowane po potwierdzonym AWAKE.
-                        BleManager.applyMasterConfiguration(prefs)
-                        Toast.makeText(this, "Rozpoczęto: $folder. AWAKE ON", Toast.LENGTH_SHORT).show()
-                    } catch (e: Exception) {
-                        SessionManager.stopCurrentSession()
-                        if (!BleManager.manualAwake) BleManager.setAwake(false)
-                        Toast.makeText(this, "Błąd zapisu sesji: ${e.message}", Toast.LENGTH_LONG).show()
+                    BleManager.startSessionAsync(applicationContext, name) { result ->
+                        result.onSuccess { folder ->
+                            BleManager.applyMasterConfiguration(prefs)
+                            if (!isDestroyed && !isFinishing) {
+                                Toast.makeText(this, "Rozpoczęto: $folder. AWAKE ON", Toast.LENGTH_SHORT).show()
+                            }
+                        }.onFailure { e ->
+                            if (!BleManager.manualAwake && !SessionManager.isSessionActive) BleManager.setAwake(false)
+                            if (!isDestroyed && !isFinishing) {
+                                Toast.makeText(this, "Błąd zapisu sesji: ${e.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        if (!isDestroyed && !isFinishing) {
+                            btnToggleSession.isEnabled = true
+                            updateSessionUIState()
+                            refreshSessionsList()
+                        }
                     }
-                    updateSessionUIState()
-                    refreshSessionsList()
                 }
             }
         }
 
+        refreshSessionsList()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateSessionUIState()
         refreshSessionsList()
     }
 
@@ -171,7 +192,9 @@ class SessionActivity : AppCompatActivity() {
                 params.setMargins(0, 0, 8, 0)
                 layoutParams = params
                 setOnClickListener {
-                    SessionManager.shareSessionFile(this@SessionActivity, folder.name)
+                    if (BleManager.sessionTransitionPending) {
+                        Toast.makeText(this@SessionActivity, "Poczekaj na zakończenie zapisu", Toast.LENGTH_SHORT).show()
+                    } else SessionManager.shareSessionFile(this@SessionActivity, folder.name)
                 }
             }
 
@@ -204,7 +227,7 @@ class SessionActivity : AppCompatActivity() {
             .setTitle("Usunięcie treningu")
             .setMessage("Czy na pewno chcesz usunąć sesję '${folder.name}'?\n\nUsunięte zostaną wszystkie dane, historia i pliki CSV. Tej operacji nie można cofnąć.")
             .setPositiveButton("TAK, USUŃ") { _, _ ->
-                if (folder.name == SessionManager.currentSessionFolderName) {
+                if (BleManager.sessionTransitionPending || folder.name == SessionManager.currentSessionFolderName) {
                     Toast.makeText(this, "Nie można usunąć trwającej sesji!", Toast.LENGTH_SHORT).show()
                 } else {
                     // Usuwa folder wraz ze wszystkimi plikami w środku

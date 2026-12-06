@@ -50,13 +50,16 @@ class HistoryActivity : AppCompatActivity() {
             .setMessage("Usunąć z pamięci RAM zderzenia, loty i bufory spoza treningów? Zapisane treningi pozostaną bez zmian.")
             .setNegativeButton("Anuluj", null)
             .setPositiveButton("Usuń") { _, _ ->
-                val removed = BleManager.clearNonSessionHistory()
-                if (removed == null) {
-                    Toast.makeText(this, "Najpierw zakończ trening", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                BleManager.clearNonSessionHistory { removed ->
+                    if (!isDestroyed && !isFinishing) {
+                        if (removed == null) {
+                            Toast.makeText(this, "Najpierw zakończ trening", Toast.LENGTH_SHORT).show()
+                        } else {
+                            setupAdapter(HistoryCacheManager.history)
+                            Toast.makeText(this, "Usunięto zdarzenia: $removed", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
-                setupAdapter(HistoryCacheManager.history)
-                Toast.makeText(this, "Usunięto zdarzenia: $removed", Toast.LENGTH_SHORT).show()
             }
             .show()
     }

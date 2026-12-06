@@ -14,18 +14,15 @@ object HistoryCacheManager {
     val history: List<HistoryEntry>
         get() = synchronized(this) { _history.toList() }
 
-    @Synchronized
     fun addEvent(entry: HistoryEntry): HistoryEntry {
         val enriched = entry.copy(
             eventId = entry.eventId ?: java.util.UUID.randomUUID().toString(),
             statistics = entry.statistics ?: MetricsCalculator.calculateEventStatistics(entry)
         )
-        // 1. Dodajemy na początek kolejki RAM (najnowsze uderzenia na górze)
-        _history.addFirst(enriched)
-
-        // Usuwamy najstarsze uderzenie z końca, jeśli przekroczymy limit
-        if (_history.size > MAX_CACHE_ENTRIES) {
-            _history.removeLast()
+        // Only the small in-memory mutation holds the UI-visible lock.
+        synchronized(this) {
+            _history.addFirst(enriched)
+            if (_history.size > MAX_CACHE_ENTRIES) _history.removeLast()
         }
 
         // 2. Automatyczny zapis na dysk, jeśli trwa jakakolwiek sesja

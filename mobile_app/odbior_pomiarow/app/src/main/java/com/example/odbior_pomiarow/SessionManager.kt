@@ -4,7 +4,8 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import java.io.File
-import java.io.FileWriter
+import java.io.BufferedWriter
+import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.*
 import androidx.preference.PreferenceManager
@@ -25,10 +26,13 @@ object SessionManager {
 
     private val gson = GsonBuilder().serializeNulls().create()
     private var nextSampleId = 1L
+    private var rowsSinceFlush = 0
+    private var lastFlushAt = 0L
+    private var csvHealthy = true
     private var activeSessionId: String? = null
     private var activeSessionFolder: File? = null
-    private var eventsWriter: FileWriter? = null
-    private var sessionWriter: FileWriter? = null
+    private var eventsWriter: BufferedWriter? = null
+    private var sessionWriter: BufferedWriter? = null
     @Volatile var isSessionActive = false
         private set
 
@@ -81,11 +85,14 @@ object SessionManager {
             File(folder, "metadata.json").writeText(
                 GsonBuilder().setPrettyPrinting().create().toJson(metadata)
             )
-            sessionWriter = FileWriter(File(folder, "telemetry_data.csv"))
+            sessionWriter = File(folder, "telemetry_data.csv").bufferedWriter()
             sessionWriter!!.write("Timestamp,H3_AX,H3_AY,H3_AZ,IMU_AX,IMU_AY,IMU_AZ,IMU_GX,IMU_GY,IMU_GZ,Lat,Lon,Fix,SampleID,PacketType\n")
             sessionWriter!!.flush()
-            eventsWriter = FileWriter(File(folder, "events.jsonl"))
+            eventsWriter = File(folder, "events.jsonl").bufferedWriter()
             nextSampleId = 1L
+            rowsSinceFlush = 0
+            lastFlushAt = SystemClock.elapsedRealtime()
+            csvHealthy = true
             activeSessionId = sessionId
             activeSessionFolder = folder
             currentSessionFolderName = folderName
@@ -110,7 +117,16 @@ object SessionManager {
             json.addProperty("schemaVersion", 2)
             json.addProperty("sampleCount", entry.samples.size)
             json.addProperty("sessionId", sessionId)
-            if (ids.size == entry.samples.size) {
+            // Commit CSV rows before publishing a JSONL record that references them.
+            try {
+                sessionWriter?.flush()
+                rowsSinceFlush = 0
+                lastFlushAt = SystemClock.elapsedRealtime()
+            } catch (e: Exception) {
+                csvHealthy = false
+                Log.e("SESSION_MANAGER", "Błąd flush CSV przed zapisem zdarzenia", e)
+            }
+            if (csvHealthy && ids.size == entry.samples.size) {
                 json.remove("samples")
                 json.add("sampleIds", gson.toJsonTree(ids))
             } else {
@@ -139,9 +155,16 @@ object SessionManager {
         val id = nextSampleId++
         return try {
             writer.write("$receivedAt,$h3x,$h3y,$h3z,$ax,$ay,$az,$gx,$gy,$gz,$lat,$lon,${if (fix) 1 else 0},$id,$packetType\n")
-            writer.flush()
-            Pair(sessionId, id)
+            rowsSinceFlush++
+            val now = SystemClock.elapsedRealtime()
+            if (rowsSinceFlush >= 16 || now - lastFlushAt >= 500L) {
+                writer.flush()
+                rowsSinceFlush = 0
+                lastFlushAt = now
+            }
+            Pair(sessionId, if (csvHealthy) id else null)
         } catch (e: Exception) {
+            csvHealthy = false
             Log.e("SESSION_MANAGER", "Błąd zapisu CSV: $id", e)
             Pair(sessionId, null)
         }
@@ -337,7 +360,7 @@ object SessionManager {
 
     // Export only a closed session. Build the archive off the UI thread.
     fun shareSessionFile(context: Context, sessionFolderName: String) {
-        if (isSessionActive && currentSessionFolderName == sessionFolderName) {
+        if (BleManager.sessionTransitionPending || (isSessionActive && currentSessionFolderName == sessionFolderName)) {
             Toast.makeText(context, "Najpierw zakończ trening", Toast.LENGTH_SHORT).show()
             return
         }

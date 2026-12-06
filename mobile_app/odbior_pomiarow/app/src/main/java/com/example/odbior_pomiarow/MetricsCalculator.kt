@@ -10,10 +10,10 @@ import kotlin.math.sqrt
 object MetricsCalculator {
 
     // --- Parametry konfiguracyjne (zmienne) ---
-    var ballMassKg: Float = 0.43f
-    var hitThresholdG: Float = 3.5f // Domyślnie 3.5G, synchronizowany z parametrem HIT z BLE
-    var airThresholdMg: Float = 300f // Próg wykrywania lotu (nieważkości)
-    var minSpinThresholdDps: Float = 10.0f // Minimalny próg rotacji
+    @Volatile var ballMassKg: Float = 0.43f
+    @Volatile var hitThresholdG: Float = 3.5f // Domyślnie 3.5G, synchronizowany z parametrem HIT z BLE
+    @Volatile var airThresholdMg: Float = 300f // Próg wykrywania lotu (nieważkości)
+    @Volatile var minSpinThresholdDps: Float = 10.0f // Minimalny próg rotacji
 
     const val SAMPLE_TIME_S = 0.030f // nominal firmware sampling period (HIT)
     const val GRAVITY_MS2 = 9.81f

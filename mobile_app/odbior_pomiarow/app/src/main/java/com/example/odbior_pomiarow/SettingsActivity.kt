@@ -91,10 +91,13 @@ class SettingsActivity : AppCompatActivity() {
                 .setMessage("Usunąć zderzenia, loty i bieżące bufory spoza treningów? Zapisane treningi nie zostaną zmienione. Wykres bieżący zostanie zresetowany.")
                 .setNegativeButton("Anuluj", null)
                 .setPositiveButton("Usuń") { _, _ ->
-                    val removed = BleManager.clearNonSessionHistory()
-                    Toast.makeText(this, if (removed == null)
-                        "Najpierw zakończ trening" else "Usunięto zdarzenia: $removed",
-                        Toast.LENGTH_SHORT).show()
+                    BleManager.clearNonSessionHistory { removed ->
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(this, if (removed == null)
+                                "Najpierw zakończ trening" else "Usunięto zdarzenia: $removed",
+                                Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
                 .show()
         }

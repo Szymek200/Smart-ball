@@ -232,6 +232,17 @@ object BleManager {
         pumpQueue()
     }
 
+    // Called by the history/settings UI. Never delete active training buffers.
+    fun clearNonSessionHistory(): Int? = synchronized(hitLock) {
+        if (SessionManager.isSessionActive) return@synchronized null
+        flightBuffer.removeAll { it.sessionId == null }
+        if (hitTrigger?.sessionId == null && hitBuffer.all { it.sessionId == null }) {
+            hitBuffer.clear()
+            hitTrigger = null
+        }
+        HistoryCacheManager.clearNonSessionEvents()
+    }
+
     private fun clearLinkState() {
         synchronized(hitLock) {
             // Do not mix samples from different connections.
@@ -514,7 +525,9 @@ object BleManager {
                 )
             )
 
-            onDataSampleReceivedListener?.invoke(h3x, h3y, h3z, ax * 1000f, ay * 1000f, az * 1000f, gx, gy, gz)
+            if (packetType != 2.toByte()) {
+                onDataSampleReceivedListener?.invoke(h3x, h3y, h3z, ax * 1000f, ay * 1000f, az * 1000f, gx, gy, gz)
+            }
 
             onGpsDataUpdateMain?.invoke(lat, lon, fix)
             onGpsDataUpdateLocation?.invoke(lat, lon, fix)

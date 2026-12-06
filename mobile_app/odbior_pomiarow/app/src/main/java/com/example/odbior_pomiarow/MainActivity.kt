@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accelChart: LineChart
     private lateinit var gyroChart: LineChart
     private var chartSampleCount = 0f
+    private var appliedClearVersion = HistoryCacheManager.nonSessionClearVersion
     private val MAX_VISIBLE_SAMPLES = 200
 
     private var isSyncingCharts = false
@@ -254,8 +255,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyHistoryClearIfNeeded() {
+        val version = HistoryCacheManager.nonSessionClearVersion
+        if (version == appliedClearVersion) return
+        appliedClearVersion = version
+        chartSampleCount = 0f
+        listOf(accelChart, gyroChart).forEach { chart ->
+            chart.data?.let { data ->
+                data.dataSets.forEach { it.clear() }
+                data.notifyDataChanged()
+            }
+            chart.xAxis.axisMinimum = 0f
+            chart.xAxis.axisMaximum = 1f
+            chart.notifyDataSetChanged()
+            chart.fitScreen()
+            chart.invalidate()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        applyHistoryClearIfNeeded()
         updateAwakeSwitch()
 
         // 1. Natychmiastowe odświeżenie GPS z pamięci BleManager po powrocie do menu głównego

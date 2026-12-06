@@ -26,6 +26,7 @@ object SessionManager {
     private val gson = GsonBuilder().serializeNulls().create()
     private var nextSampleId = 1L
     private var activeSessionId: String? = null
+    private var activeSessionFolder: File? = null
     private var eventsWriter: FileWriter? = null
     private var sessionWriter: FileWriter? = null
     @Volatile var isSessionActive = false
@@ -86,6 +87,7 @@ object SessionManager {
             eventsWriter = FileWriter(File(folder, "events.jsonl"))
             nextSampleId = 1L
             activeSessionId = sessionId
+            activeSessionFolder = folder
             currentSessionFolderName = folderName
             isSessionActive = true
             return folderName
@@ -150,6 +152,8 @@ object SessionManager {
      */
     @Synchronized
     fun stopCurrentSession() {
+        val folder = activeSessionFolder
+        val endedAt = System.currentTimeMillis()
         isSessionActive = false
         try {
             sessionWriter?.close()
@@ -165,7 +169,122 @@ object SessionManager {
             eventsWriter = null
             currentSessionFolderName = null
             activeSessionId = null
+            activeSessionFolder = null
         }
+        // Only saved events from this session, not the 500-entry RAM cache.
+        if (folder != null) {
+            try {
+                generateSessionStatistics(folder, endedAt)
+            } catch (e: Exception) {
+                Log.e("SESSION_MANAGER", "Błąd generowania statistics.json", e)
+            }
+        }
+    }
+
+    private fun generateSessionStatistics(folder: File, endedAt: Long) {
+        val metadata = gson.fromJson(
+            File(folder, "metadata.json").readText(), JsonObject::class.java
+        )
+        val start = metadata.get("startTime").asLong
+        val sessionId = metadata.get("sessionId").asString
+
+        // Aggregate only persisted metrics; no CSV reading or recalculation.
+        var totalHits = 0
+        var totalFlights = 0
+        var eventsWithStatistics = 0
+        val hitStats = mutableListOf<EventStatistics>()
+        val flightStats = mutableListOf<EventStatistics>()
+
+        File(folder, "events.jsonl").forEachLine { line ->
+            if (line.isNotBlank()) {
+                val record = gson.fromJson(line, JsonObject::class.java)
+                require(record.get("sessionId")?.asString == sessionId) {
+                    "Zdarzenie z innego treningu"
+                }
+                val type = record.get("type").asString
+                val stats = record.get("statistics")
+                    ?.takeUnless { it.isJsonNull }
+                    ?.let { gson.fromJson(it, EventStatistics::class.java) }
+                if (stats != null) eventsWithStatistics++
+                when (type) {
+                    "HIT" -> {
+                        totalHits++
+                        if (stats != null) hitStats.add(stats)
+                    }
+                    "FLIGHT" -> {
+                        totalFlights++
+                        if (stats != null) flightStats.add(stats)
+                    }
+                }
+            }
+        }
+
+        fun values(stats: List<EventStatistics>, get: (EventStatistics) -> Float?): List<Double> =
+            stats.mapNotNull { get(it)?.toDouble()?.takeIf { value -> value.isFinite() } }
+
+        fun mean(data: List<Double>): Double? = data.takeIf { it.isNotEmpty() }?.average()
+        fun sum(data: List<Double>): Double? = data.takeIf { it.isNotEmpty() }?.sum()
+
+        val impacts = values(hitStats) { it.peakImpactG }
+        // The current velocity estimator uses zero as a failure/no-estimate value.
+        val validVelocities = hitStats.filter {
+            val speed = it.exitVelocityKmH
+            speed != null && speed.isFinite() && speed > 0f
+        }
+        val velocities = values(validVelocities) { it.exitVelocityKmH }
+        val energies = values(validVelocities) { it.energyJ }
+        val maxSpin = values(hitStats + flightStats) { it.maxSpinRPM }
+        val flightSpin = values(flightStats) { it.averageSpinRPM }
+        val hangTimes = values(flightStats) { it.hangTimeSeconds }
+        val contactTimes = hitStats.mapNotNull { it.contactTimeMs?.toDouble() }
+        val smash = values(hitStats) { it.smashFactor }
+
+        // Same consistency formula as MetricsCalculator, using saved peaks in g.
+        val consistency = if (impacts.size >= 3) {
+            val avg = impacts.average()
+            val variance = impacts.map { (it - avg) * (it - avg) }.average()
+            (100.0 - 4.0 * kotlin.math.sqrt(variance)).coerceIn(0.0, 100.0).toInt()
+        } else null
+
+        val summary = linkedMapOf<String, Any?>(
+            "summarySchemaVersion" to 1,
+            "sessionId" to sessionId,
+            "sessionName" to metadata.get("sessionName").asString,
+            "startTime" to start,
+            "endTime" to endedAt,
+            "sessionDurationSeconds" to ((endedAt - start).coerceAtLeast(0L) / 1000.0),
+            "totalEvents" to totalHits + totalFlights,
+            "totalHits" to totalHits,
+            "totalFlights" to totalFlights,
+            "eventsWithStatistics" to eventsWithStatistics,
+            "maxImpactG" to impacts.maxOrNull(),
+            "averageImpactG" to mean(impacts),
+            "maxVelocityKmH" to velocities.maxOrNull(),
+            "averageVelocityKmH" to mean(velocities),
+            "velocityEstimateCount" to velocities.size,
+            "totalEnergyJ" to sum(energies),
+            "energyEstimateCount" to energies.size,
+            "maxSpinRPM" to maxSpin.maxOrNull(),
+            "averageSpinRPM" to mean(flightSpin),
+            "averageSpinMeaning" to "mean of saved FLIGHT averages",
+            "totalHangTimeSeconds" to sum(hangTimes),
+            "maxHangTimeSeconds" to hangTimes.maxOrNull(),
+            "averageHangTimeSeconds" to mean(hangTimes),
+            "averageContactTimeMs" to mean(contactTimes),
+            "averageSmashFactor" to mean(smash),
+            "consistencyScore" to consistency,
+            "estimatedMetrics" to true,
+            "scope" to "completed events persisted in events.jsonl"
+        )
+        val target = File(folder, "statistics.json")
+        val temp = File(folder, "statistics.json.tmp")
+        try {
+            temp.writeText(GsonBuilder().serializeNulls().setPrettyPrinting().create().toJson(summary))
+            check(temp.renameTo(target)) { "Nie można zapisać statistics.json" }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+        Log.i("SESSION_MANAGER", "STATISTICS SAVED: HIT=$totalHits FLIGHT=$totalFlights")
     }
 
     // Read compact v2 records and legacy records with embedded samples.
@@ -206,7 +325,9 @@ object SessionManager {
             val ids = record.getAsJsonArray("sampleIds")
             if (ids != null) {
                 val samples = ids.map { id ->
-                    rows[id.asLong] ?: error("Brak próbki CSV: ${id.asLong}")
+                    (rows[id.asLong] ?: error("Brak próbki CSV: ${id.asLong}")).copy(
+                        sessionId = record.get("sessionId")?.takeUnless { it.isJsonNull }?.asString
+                    )
                 }
                 record.add("samples", gson.toJsonTree(samples))
             }
@@ -228,7 +349,7 @@ object SessionManager {
                 require(folder.isDirectory)
                 val zipFile = File(base, "$sessionFolderName-${UUID.randomUUID()}.zip")
                 ZipOutputStream(zipFile.outputStream().buffered()).use { zip ->
-                    val files = folder.listFiles()?.filter { it.isFile } ?: emptyList()
+                    val files = folder.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: emptyList()
                     require(files.isNotEmpty())
                     files.forEach { file ->
                         zip.putNextEntry(ZipEntry(file.name))

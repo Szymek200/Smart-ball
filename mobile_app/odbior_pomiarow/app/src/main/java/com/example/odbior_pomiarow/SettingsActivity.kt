@@ -86,8 +86,17 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnClearCache).setOnClickListener {
-            HistoryCacheManager.clearCache()
-            Toast.makeText(this, "Wyczyszczono historię zdarzeń z pamięci RAM", Toast.LENGTH_SHORT).show()
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Wyczyść historię spoza treningów")
+                .setMessage("Usunąć zderzenia, loty i bieżące bufory spoza treningów? Zapisane treningi nie zostaną zmienione. Wykres bieżący zostanie zresetowany.")
+                .setNegativeButton("Anuluj", null)
+                .setPositiveButton("Usuń") { _, _ ->
+                    val removed = BleManager.clearNonSessionHistory()
+                    Toast.makeText(this, if (removed == null)
+                        "Najpierw zakończ trening" else "Usunięto zdarzenia: $removed",
+                        Toast.LENGTH_SHORT).show()
+                }
+                .show()
         }
 
         // Pobierz aktualną konfigurację sprzętową po wejściu w widok

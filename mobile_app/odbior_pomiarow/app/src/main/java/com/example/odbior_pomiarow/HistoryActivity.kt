@@ -29,6 +29,7 @@ class HistoryActivity : AppCompatActivity() {
         val sessionFolderName = intent.getStringExtra("SESSION_FOLDER_NAME")
 
         val clearButton = findViewById<Button>(R.id.btnClearNonSessionHits)
+        clearButton.text = "WYCZYŚĆ HISTORIĘ SPOZA TRENINGÓW"
         clearButton.visibility = if (sessionFolderName == null) View.VISIBLE else View.GONE
         clearButton.setOnClickListener { confirmClearNonSessionHits() }
 
@@ -45,13 +46,17 @@ class HistoryActivity : AppCompatActivity() {
     // Wyciągnęliśmy to do osobnej metody, żeby móc odświeżyć adapter po wczytaniu pliku
     private fun confirmClearNonSessionHits() {
         AlertDialog.Builder(this)
-            .setTitle("Usuń zderzenia spoza treningów")
-            .setMessage("Usunąć z pamięci RAM zderzenia niezwiązane z treningami? Loty i zapisane treningi pozostaną bez zmian.")
+            .setTitle("Wyczyść historię spoza treningów")
+            .setMessage("Usunąć z pamięci RAM zderzenia, loty i bufory spoza treningów? Zapisane treningi pozostaną bez zmian.")
             .setNegativeButton("Anuluj", null)
             .setPositiveButton("Usuń") { _, _ ->
-                val removed = HistoryCacheManager.clearNonSessionHits()
+                val removed = BleManager.clearNonSessionHistory()
+                if (removed == null) {
+                    Toast.makeText(this, "Najpierw zakończ trening", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
                 setupAdapter(HistoryCacheManager.history)
-                Toast.makeText(this, "Usunięto zderzenia: $removed", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Usunięto zdarzenia: $removed", Toast.LENGTH_SHORT).show()
             }
             .show()
     }

@@ -7,6 +7,8 @@ object HistoryCacheManager {
     private const val MAX_CACHE_ENTRIES = 500
 
     private val _history = ArrayDeque<HistoryEntry>()
+    @Volatile var nonSessionClearVersion = 0L
+        private set
 
     // Publiczna lista (tylko do odczytu) dla widoków
     val history: List<HistoryEntry>
@@ -43,6 +45,18 @@ object HistoryCacheManager {
                 entry.samples.isNotEmpty() &&
                 entry.samples.all { it.sessionId == null }
         }
+        return before - _history.size
+    }
+
+    // Clear only events whose received samples have no training identity.
+    @Synchronized
+    fun clearNonSessionEvents(): Int {
+        val before = _history.size
+        _history.removeAll { entry ->
+            entry.samples.isNotEmpty() &&
+                entry.samples.all { it.sessionId == null }
+        }
+        nonSessionClearVersion++
         return before - _history.size
     }
 

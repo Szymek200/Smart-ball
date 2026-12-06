@@ -15,5 +15,7 @@ void button_init(void);
 void button_task(void *pvParameters);
 
 void button_leds_set_sleep(bool sleeping);
+// Wstrzymuje gesty BLE podczas usypiania i wybudzania.
+void button_set_wake_pending(bool pending);
 
 #endif

@@ -1,6 +1,8 @@
 #include "measure.h"
 #include "normalize.h"
-#include "gsm.h" 
+#include "gsm.h"
+#include "button.h"
+#include "esp_timer.h" 
 
 #include <math.h> 
 #include <string.h> 
@@ -20,7 +22,7 @@
 
 #define BUF_SIZE (1024)
 
-// 1: test z awaryjnym wybudzeniem po 15 s; 0: tylko GPIO39.
+// 1: test z awaryjnym wybudzeniem po 15 s; 0: IMU lub przycisk.
 #define IMU_WAKE_TEST_TIMER 0
 // 1: czuly prog testowy 0.25 g; 0: prog z config_wake_ths_g.
 #define IMU_WAKE_TEST_THRESHOLD 0
@@ -59,7 +61,7 @@ static TaskHandle_t sensors_task_handle = NULL;
 
 // zmienne konfiguracyjne
 float crash_threshold_g = 2.0f;   // prog zderzenia
-float config_wake_ths_g = 2.0f;   // prog wybudzenia 
+float config_wake_ths_g = 1.5f;   // prog wybudzenia 
 float config_sleep_ths_g = 1.1f; // prog uspiennia
 int config_idle_time_s = 60;      // Wymagany czas bezruchu w sekundach
 
@@ -333,95 +335,82 @@ void sensors_set(bool GPS_on)
 
 }
 
+static bool wake_other_requested(void)
+{
+    return (imu_wake_ready && gpio_get_level(PIN_IMU_INT1)) || get_keep_awake() ||
+           is_phone_connected || !config_enable_sleep;
+}
+
 void sensors_enter_light_sleep(void)
 {
-    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) {
-        ESP_LOGI(TAG, "Sleep zablokowany");
-        return;
-    }
-
+    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) return;
     if (!gsm_suspend()) {
         ESP_LOGI(TAG, "Sleep odroczony: GSM zajety");
         return;
     }
 
-    bool gpio_armed = false;
-#if IMU_WAKE_TEST_TIMER
+    bool imu_armed = false;
+    bool button_armed = false;
     bool timer_armed = false;
-#endif
     esp_err_t err;
     lsm6dsv16x_all_sources_t sources = {0};
 
-    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) {
-        goto cleanup;
-    }
+    button_set_wake_pending(true);
+    button_leds_set_sleep(true);
+    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) goto cleanup;
 
+    // Awaria konfiguracji IMU nie blokuje zapasowego wybudzania przyciskiem.
     imu_wake_ready = imu_configure_wakeup();
-    if (!imu_wake_ready) goto cleanup;
-
-    // Odczyt zrodel usuwa stare zatrzasniete przerwanie.
-    if (lsm6dsv16x_all_sources_get(&imu_ctx, &sources) != 0) {
+    if (imu_wake_ready && lsm6dsv16x_all_sources_get(&imu_ctx, &sources) != 0) {
         ESP_LOGE(TAG, "Nie mozna wyczyscic przerwania IMU");
-        goto cleanup;
+        imu_wake_ready = false;
     }
-
-    err = gpio_wakeup_enable(PIN_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
+    if (imu_wake_ready) {
+        err = gpio_wakeup_enable(PIN_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
+        if (err == ESP_OK) imu_armed = true;
+        else ESP_LOGE(TAG, "IMU wake: %s", esp_err_to_name(err));
+    }
+    err = gpio_wakeup_enable(BUTTON_PIN, GPIO_INTR_HIGH_LEVEL);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "gpio_wakeup_enable: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "Button wake: %s", esp_err_to_name(err));
         goto cleanup;
     }
-    gpio_armed = true;
-
+    button_armed = true;
     err = esp_sleep_enable_gpio_wakeup();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_sleep_enable_gpio_wakeup: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-
+    if (err != ESP_OK) goto cleanup;
 #if IMU_WAKE_TEST_TIMER
     err = esp_sleep_enable_timer_wakeup(15000000ULL);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Timer wakeup: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
+    if (err != ESP_OK) goto cleanup;
     timer_armed = true;
 #endif
 
-    int level = gpio_get_level(PIN_IMU_INT1);
-    ESP_LOGW(TAG, "GPIO39 przed snem: %d", level);
-    if (level != 0) {
-        ESP_LOGW(TAG, "INT1 aktywne - pomijam uspienie");
-        goto cleanup;
-    }
-    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) goto cleanup;
+    // Nie zasypiaj z aktywnym wejsciem przycisku.
+    if (gpio_get_level(BUTTON_PIN) || wake_other_requested()) goto cleanup;
 
-    ESP_LOGW(TAG, "Wchodze w LIGHT SLEEP (IMU GPIO39)");
+    ESP_LOGI(TAG, "LIGHT SLEEP: IMU GPIO39 lub przycisk GPIO19");
     uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
-
     err = esp_light_sleep_start();
-    int wake_level = gpio_get_level(PIN_IMU_INT1);
-    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-
     if (err == ESP_OK) {
-        ESP_LOGW(TAG, "ESP32 WYBUDZONY: %s, cause=%d, GPIO39=%d",
-                 cause == ESP_SLEEP_WAKEUP_GPIO ? "GPIO" :
-                 cause == ESP_SLEEP_WAKEUP_TIMER ? "TIMER" : "INNE",
-                 (int)cause, wake_level);
+        esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+        int imu_level = gpio_get_level(PIN_IMU_INT1);
+        int button_level = gpio_get_level(BUTTON_PIN);
+        ESP_LOGI(TAG, "WYBUDZENIE: cause=%d, IMU=%d, BUTTON=%d",
+                 (int)cause, imu_level, button_level);
+        if (cause == ESP_SLEEP_WAKEUP_GPIO && button_level) {
+            ESP_LOGI(TAG, "WYBUDZENIE: przycisk GPIO19");
+        }
     } else {
         ESP_LOGW(TAG, "Light sleep: %s", esp_err_to_name(err));
     }
 
 cleanup:
-    if (gpio_armed) {
-        gpio_wakeup_disable(PIN_IMU_INT1);
-        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-    }
-#if IMU_WAKE_TEST_TIMER
+    if (imu_armed) gpio_wakeup_disable(PIN_IMU_INT1);
+    if (button_armed) gpio_wakeup_disable(BUTTON_PIN);
+    if (imu_armed || button_armed) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
     if (timer_armed) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-#endif
-    if (lsm6dsv16x_all_sources_get(&imu_ctx, &sources) != 0) {
-        ESP_LOGE(TAG, "Blad czyszczenia przerwania po snie");
-    }
+    if (imu_wake_ready) lsm6dsv16x_all_sources_get(&imu_ctx, &sources);
+    button_leds_set_sleep(false);
+    button_set_wake_pending(false);
     gsm_resume();
 }
 

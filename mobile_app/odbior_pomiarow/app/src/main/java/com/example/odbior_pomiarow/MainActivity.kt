@@ -1,5 +1,10 @@
 package com.example.odbior_pomiarow
 
+import android.os.Handler
+import android.os.Looper
+import org.eclipse.paho.client.mqttv3.*
+import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
+import java.util.concurrent.TimeUnit
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -50,6 +55,27 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusTextView: TextView
     private lateinit var connectionStatusTextView: TextView
+    private lateinit var mqttStatusTextView: TextView
+    private val mqttObserver: (MqttManager.State) -> Unit = { state ->
+        val (label, color) = when (state) {
+            MqttManager.State.CONNECTED -> "MQTT aplikacji: Połączono" to "#B3FFB3"
+            MqttManager.State.CONNECTING -> "MQTT aplikacji: Łączenie..." to "#FFF0B3"
+            MqttManager.State.DISCONNECTED -> "MQTT aplikacji: Rozłączono" to "#FFB3B3"
+        }
+        mqttStatusTextView.text = label
+        mqttStatusTextView.setBackgroundColor(Color.parseColor(color))
+    }
+
+    override fun onStart() {
+        super.onStart()
+        MqttManager.observe(mqttObserver)
+        MqttManager.start()
+    }
+
+    override fun onStop() {
+        MqttManager.removeObserver(mqttObserver)
+        super.onStop()
+    }
     private lateinit var switchKeepAwake: SwitchCompat
     private lateinit var tvAwakeStatus: TextView
     private var updatingAwakeSwitch = false
@@ -112,7 +138,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "✈️ LOT: ${entry.durationMs}ms | ${String.format("%.0f", rpm)} RPM", Toast.LENGTH_SHORT).show()
                 }
 
-               
+
                 updateSessionStatistics()
             }
         }
@@ -353,6 +379,7 @@ class MainActivity : AppCompatActivity() {
 
         statusTextView = findViewById(R.id.statusTextView)
         connectionStatusTextView = findViewById(R.id.connectionStatusTextView)
+        mqttStatusTextView = findViewById(R.id.mqttStatusTextView)
         switchKeepAwake = findViewById(R.id.switchKeepAwake)
         tvAwakeStatus = findViewById(R.id.tvAwakeStatus)
         switchKeepAwake.setOnCheckedChangeListener { _, checked ->
@@ -507,6 +534,106 @@ class MainActivity : AppCompatActivity() {
                     tvSessionConsistency.text = "Powtarzalność: $consistency%"
                 }
             }
+        }
+    }
+}
+
+// Jeden klient MQTT na proces aplikacji. Operacje sieciowe poza wątkiem UI.
+object MqttManager {
+    enum class State { CONNECTING, CONNECTED, DISCONNECTED }
+    private const val BROKER_URI = "tcp://broker.emqx.io:1883"
+    private const val LOCATION_TOPIC = "esp32/device/location"
+    private const val AUDIO_TOPIC = "esp32/device/audio"
+    private val worker = Executors.newSingleThreadScheduledExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var client: MqttClient? = null
+    @Volatile private var state = State.DISCONNECTED
+    private var started = false
+    private var subscribed = false // tylko worker
+    @Volatile private var locationWanted = false
+    private val observers = mutableSetOf<(State) -> Unit>() // tylko UI
+    private var locationListener: ((String) -> Unit)? = null // tylko UI
+
+    fun observe(listener: (State) -> Unit) {
+        observers.add(listener)
+        listener(state)
+    }
+    fun removeObserver(listener: (State) -> Unit) { observers.remove(listener) }
+    private fun updateState(value: State) {
+        state = value
+        main.post { observers.toList().forEach { it(state) } }
+    }
+    @Synchronized fun start() {
+        if (started) return
+        started = true
+        // Ponawia również pierwszą nieudaną próbę; bez równoległych connect().
+        worker.scheduleWithFixedDelay({ maintainConnection() }, 0, 5, TimeUnit.SECONDS)
+    }
+    private fun maintainConnection() {
+        try {
+            val c = client ?: MqttClient(BROKER_URI, MqttClient.generateClientId(), MemoryPersistence()).also { newClient ->
+                newClient.setCallback(object : MqttCallback {
+                    override fun connectionLost(cause: Throwable?) {
+                        worker.execute {
+                            subscribed = false
+                            if (!newClient.isConnected) updateState(State.DISCONNECTED)
+                        }
+                    }
+                    override fun messageArrived(topic: String?, message: MqttMessage?) {
+                        if (topic != LOCATION_TOPIC || message == null || BleManager.isConnected) return
+                        val payload = String(message.payload, Charsets.UTF_8)
+                        main.post { if (locationWanted && !BleManager.isConnected) locationListener?.invoke(payload) }
+                    }
+                    override fun deliveryComplete(token: IMqttDeliveryToken?) {}
+                })
+                newClient.timeToWait = 10000L
+                client = newClient
+            }
+            if (!c.isConnected) {
+                subscribed = false
+                updateState(State.CONNECTING)
+                c.connect(MqttConnectOptions().apply {
+                    isCleanSession = true
+                    isAutomaticReconnect = false // ponawianie kontroluje worker
+                    connectionTimeout = 8
+                    keepAliveInterval = 15
+                })
+            }
+            if (state != State.CONNECTED) updateState(State.CONNECTED)
+            syncSubscription()
+        } catch (e: Exception) {
+            Log.w("SMART_BALL", "MQTT: błąd połączenia/subskrypcji", e)
+            updateState(if (client?.isConnected == true) State.CONNECTED else State.DISCONNECTED)
+        }
+    }
+    private fun syncSubscription() {
+        val c = client ?: return
+        if (!c.isConnected) { subscribed = false; return }
+        val wanted = locationWanted && !BleManager.isConnected
+        if (wanted == subscribed) return
+        if (wanted) c.subscribe(LOCATION_TOPIC, 0) else c.unsubscribe(LOCATION_TOPIC)
+        subscribed = wanted
+    }
+    fun setLocationListener(listener: ((String) -> Unit)?) {
+        locationListener = listener
+        locationWanted = listener != null
+        refreshLocationSubscription()
+    }
+    fun refreshLocationSubscription() {
+        worker.execute {
+            try { syncSubscription() } catch (e: Exception) { Log.w("SMART_BALL", "MQTT: subskrypcja", e) }
+        }
+    }
+    fun sendBuzzer(turnOn: Boolean, done: (Boolean) -> Unit) {
+        worker.execute {
+            val success = try {
+                val c = client
+                if (c == null || !c.isConnected) false else {
+                    c.publish(AUDIO_TOPIC, MqttMessage((if (turnOn) "PLAY" else "STOP").toByteArray()).apply { qos = 1 })
+                    true
+                }
+            } catch (e: Exception) { Log.w("SMART_BALL", "MQTT: publikacja", e); false }
+            main.post { done(success) }
         }
     }
 }

@@ -102,6 +102,10 @@ gpio_set_level(CONVERTER_EN_PIN, 1);
         return;
     }
 
+    // Przygotuj profil i blokady GSM zanim BLE zacznie przyjmować komendy.
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    gsm_init();
     ble_config_init();
 
     //wylaczam gps na czas jego symulacji do testow mqtt
@@ -111,18 +115,16 @@ gpio_set_level(CONVERTER_EN_PIN, 1);
 
 
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-
     //Inicjalizacja sprzętowa modemu GSM (PPP + MQTT)
     ESP_LOGI(TAG, "---------------------------------");
     ESP_LOGI(TAG, "Uruchamianie modemu GSM i MQTT...");
-    gsm_init();
     gsm_resume();
     sensors_task_start();
 
     // wysylanie lokalizacji poprzez gsm
     ESP_LOGI(TAG, "Tworzenie zadania lte_sender_task...");
-    xTaskCreate(lte_sender_task, "lte_sender_task", 4096, NULL, 5, NULL);
+    if (xTaskCreate(lte_sender_task, "lte_sender_task", 4096, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Nie udało się utworzyć lte_sender_task");
+    }
 
 }

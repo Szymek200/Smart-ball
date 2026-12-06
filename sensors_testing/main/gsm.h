@@ -10,6 +10,8 @@
 #include "freertos/queue.h"  
 #include "measure.h"         
 #include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
 
 /*
 #define MODEM_UART_TX_PIN      17  // ESP32-S3 bezpieczny cyfrowy TX
@@ -39,6 +41,28 @@ extern QueueHandle_t gps_queue;
 
 void startGSM(void);
 void lte_sender_task(void *pvParameters);
+// Profil APN zapisany w NVS. PIN jest jednorazowy i nie trafia do NVS.
+#define GSM_APN_MAX 100
+#define GSM_USER_MAX 64
+#define GSM_PASS_MAX 64
+#define GSM_PIN_MAX 8
+#define GSM_SIM_PAYLOAD_MAX 256
+
+typedef struct {
+    char apn[GSM_APN_MAX + 1];
+    char username[GSM_USER_MAX + 1];
+    char password[GSM_PASS_MAX + 1];
+    uint8_t network; // 0=LTE-M/NB, 1=LTE-M, 2=NB, 3=2G, 4=AUTO
+    uint8_t auth;    // 0=none, 1=PAP, 2=CHAP, 3=PAP/CHAP
+} gsm_config_t;
+
+// Dane publiczne do BLE: hasło nie jest odsyłane.
+bool gsm_get_sim_public(gsm_config_t *out, bool *has_password, char *operator_name, size_t operator_size);
+bool gsm_save_sim_payload(char *payload);
+bool gsm_reset_sim_config(void);
+const char *gsm_get_sim_status(void);
+bool gsm_is_mqtt_connected(void);
+
 void gsm_init(void);
 bool gsm_suspend(void);
 void gsm_resume(void);

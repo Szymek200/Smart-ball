@@ -20,6 +20,7 @@
 
 #include "measure.h"
 #include "config_manager.h"
+#include "gsm.h"
 
 
 void ble_store_config_init(void);
@@ -49,6 +50,15 @@ static bool closing_link = false;
 static bool link_was_bonded = false;
 static bool link_repairing = false;
 static bool link_verified = false;
+static char sim_rx[GSM_SIM_PAYLOAD_MAX + 1];
+static size_t sim_rx_len;
+static bool sim_rx_active;
+static void sim_rx_clear(void)
+{
+    memset(sim_rx, 0, sizeof(sim_rx));
+    sim_rx_len = 0;
+    sim_rx_active = false;
+}
 
 // Dostęp z button_task / ble_data_tx_task.
 static atomic_int ui_state = BLE_UI_OFF;
@@ -394,6 +404,7 @@ static int ble_app_gap_event(struct ble_gap_event *event, void *arg)
     (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT: {
+        sim_rx_clear();
         if (event->connect.status != 0) {
             request_advertise();
             break;
@@ -483,6 +494,7 @@ static int ble_app_gap_event(struct ble_gap_event *event, void *arg)
     }
 
     case BLE_GAP_EVENT_DISCONNECT:
+        sim_rx_clear();
         is_phone_connected = false;
         atomic_store(&is_notify_enabled, false);
         atomic_store(&active_conn_handle, BLE_HS_CONN_HANDLE_NONE);
@@ -614,13 +626,47 @@ static bool process_ble_command(const char *cmd)
     return false;
 }
 
+// Każdy fragment ma najwyżej 20 bajtów, nawet dla domyślnego MTU 23.
+// Tylko APPLY zatwierdza pełny profil; sukces GATT oznacza nvs_commit OK.
+static int handle_sim_write(const char *cmd)
+{
+    if (strcmp(cmd, "SIM:BEGIN") == 0) {
+        sim_rx_clear();
+        sim_rx_active = true;
+        return 0;
+    }
+    if (strcmp(cmd, "SIM:CANCEL") == 0) { sim_rx_clear(); return 0; }
+    if (strcmp(cmd, "SIM:RESET") == 0) {
+        sim_rx_clear();
+        return gsm_reset_sim_config() ? 0 : BLE_ATT_ERR_UNLIKELY;
+    }
+    if (strncmp(cmd, "SIM+", 4) == 0) {
+        size_t n = strlen(cmd + 4);
+        if (!sim_rx_active || !n || n > 16 || sim_rx_len + n > GSM_SIM_PAYLOAD_MAX) {
+            sim_rx_clear();
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
+        memcpy(sim_rx + sim_rx_len, cmd + 4, n + 1);
+        sim_rx_len += n;
+        return 0;
+    }
+    if (strcmp(cmd, "SIM:APPLY") == 0) {
+        bool ok = sim_rx_active && gsm_save_sim_payload(sim_rx);
+        sim_rx_clear();
+        return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
+    }
+    sim_rx_clear();
+    return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
+}
+
 static int handle_config_write(struct ble_gatt_access_ctxt *ctxt)
 {
     char rx_buffer[128];
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
 
     if (len >= sizeof(rx_buffer)) {
-        len = sizeof(rx_buffer) - 1;
+        sim_rx_clear();
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
 
     int rc = ble_hs_mbuf_to_flat(ctxt->om, rx_buffer, len, NULL);
@@ -630,6 +676,16 @@ static int handle_config_write(struct ble_gatt_access_ctxt *ctxt)
     }
 
     rx_buffer[len] = '\0';
+    if (len >= 4 && (!memcmp(rx_buffer, "SIM:", 4) || !memcmp(rx_buffer, "SIM+", 4))) {
+        // Nie obcinaj ani nie loguj danych uwierzytelniających.
+        for (int i = 0; i < len; ++i) {
+            unsigned char c = (unsigned char)rx_buffer[i];
+            if (c < 32 || c > 126) { sim_rx_clear(); return BLE_ATT_ERR_UNLIKELY; }
+        }
+        int result = handle_sim_write(rx_buffer);
+        memset(rx_buffer, 0, sizeof(rx_buffer));
+        return result;
+    }
     for (int i = 0; i < len; i++) {
         if (rx_buffer[i] == '\r' || rx_buffer[i] == '\n') {
             rx_buffer[i] = '\0';
@@ -670,17 +726,23 @@ static int handle_config_write(struct ble_gatt_access_ctxt *ctxt)
 
 static int handle_config_read(struct ble_gatt_access_ctxt *ctxt)
 {
-    char tx_buffer[128];
-    snprintf(tx_buffer, sizeof(tx_buffer),
-         "CFG:%.2f:%.3f:%d:%.1f:%d\n",
-         config_wake_ths_g,
-         config_sleep_ths_g,
-         config_idle_time_s,
-         crash_threshold_g,
-         get_keep_awake() ? 1 : 0);
-
-    ESP_LOGI(TAG, "[BLE] Wysyłam konfigurację: %s", tx_buffer);
-
+    char tx_buffer[384];
+    int n = snprintf(tx_buffer, sizeof(tx_buffer),
+         "CFG:%.2f:%.3f:%d:%.1f:%d",
+         config_wake_ths_g, config_sleep_ths_g, config_idle_time_s,
+         crash_threshold_g, get_keep_awake() ? 1 : 0);
+    if (n < 0 || n >= (int)sizeof(tx_buffer)) return BLE_ATT_ERR_UNLIKELY;
+    gsm_config_t cfg;
+    bool has_password;
+    char operator_name[33];
+    if (gsm_get_sim_public(&cfg, &has_password, operator_name, sizeof(operator_name))) {
+        int extra = snprintf(tx_buffer + n, sizeof(tx_buffer) - (size_t)n,
+            ":SIM1:%s:%s:%u:%u:%u:%s:%u:%s:END",
+            cfg.apn, cfg.username, (unsigned)cfg.network, (unsigned)cfg.auth,
+            has_password ? 1u : 0u, gsm_get_sim_status(), gsm_is_mqtt_connected() ? 1u : 0u, operator_name);
+        if (extra < 0 || extra >= (int)(sizeof(tx_buffer) - (size_t)n)) return BLE_ATT_ERR_UNLIKELY;
+    }
+    // Dotychczasowe pola CFG i ich indeksy są niezmienione.
     int rc = os_mbuf_append(ctxt->om, tx_buffer, strlen(tx_buffer));
     return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }

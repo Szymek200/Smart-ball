@@ -48,6 +48,18 @@
         </LinearLayout>
 
         <TextView
+            android:id="@+id/mqttStatusTextView"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:padding="4dp"
+            android:text="MQTT aplikacji: Łączenie..."
+            android:textColor="#212121"
+            android:background="#FFF0B3"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/tvAwakeStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

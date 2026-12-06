@@ -181,6 +181,7 @@ object BleManager {
     private class GattOp(
         val kind: OpKind,
         val command: String = "",
+        val simOnly: Boolean = false,
         val done: (Boolean) -> Unit = {}
     )
     private val operations = ArrayDeque<GattOp>()
@@ -191,6 +192,29 @@ object BleManager {
     private var awakePending = false
     private var lastDeviceAddress: String? = null
     private var initialConfigRead = true
+    private var simTransactionPending = false
+    private var lastSimConfig: SimConfig? = null
+
+    data class SimConfig(
+        val apn: String, val username: String, val network: Int,
+        val auth: Int, val hasPassword: Boolean, val status: String,
+        val mqttConnected: Boolean, val operatorName: String
+    )
+
+    private fun parseSimConfiguration(response: String): SimConfig? {
+        val t = response.trimEnd('\r', '\n').split(":")
+        if (t.size != 16 || t[0] != "CFG" || t[6] != "SIM1" || t[15] != "END") return null
+        val network = t[9].toIntOrNull() ?: return null
+        val auth = t[10].toIntOrNull() ?: return null
+        if (network !in 0..4 || auth !in 0..3 || t[11] !in listOf("0", "1") || t[13] !in listOf("0", "1")) return null
+        return SimConfig(t[7], t[8], network, auth, t[11] == "1", t[12], t[13] == "1", t[14])
+    }
+
+    // ASCII bez separatorów protokołu i znaków mogących przerwać argument AT.
+    fun validSimApn(value: String) = value.matches(Regex("[A-Za-z0-9._-]{1,100}"))
+    fun validSimCredential(value: String) = value.length <= 64 &&
+        value.all { it.code in 32..126 && it != '"' && it != '\\' && it != '|' && it != ':' }
+    fun validSimPin(value: String) = value.isEmpty() || value.matches(Regex("[0-9]{4,8}"))
     // All connection setup fields are owned by the main looper.
     private var connecting = false
     private var discoveryStarted = false
@@ -393,7 +417,7 @@ object BleManager {
     private fun finishOp(ok: Boolean) {
         val op = activeOp ?: return
         activeOp = null
-        if (!ok) Log.w(TAG, "GATT nie powiodło się: ${op.kind} ${op.command}")
+        if (!ok) Log.w(TAG, "GATT nie powiodło się: ${op.kind}") // bez haseł i PIN-u
         op.done(ok)
         pumpQueue()
     }
@@ -433,6 +457,7 @@ object BleManager {
         configReady = false
         setupStarted = false
         initialConfigRead = true
+        lastSimConfig = null
         configCharacteristic = null
         dataCharacteristic = null
         awakeConfirmed = null
@@ -699,6 +724,7 @@ object BleManager {
             val wasInitialRead = initialConfigRead
             if (ok) {
                 val response = String(value, Charsets.UTF_8)
+                lastSimConfig = parseSimConfiguration(response)
                 parseAndSaveConfiguration(response)
                 if (response.startsWith("CFG:")) {
                     val awake = when (response.trim().split(":").getOrNull(5)) {
@@ -718,7 +744,9 @@ object BleManager {
                     }
                     notifyAwake()
                 }
-                onDataReceivedListener?.invoke(response)
+                if (activeOp?.simOnly != true) onDataReceivedListener?.invoke(response)
+            } else {
+                lastSimConfig = null
             }
             finishOp(ok)
             // Po restarcie piłki w trakcie treningu ponownie włącz ochronę.
@@ -899,6 +927,55 @@ object BleManager {
             val value = sharedPrefs.all[key] ?: continue
             sendCommand("CMD:${key.removePrefix("ESP_")}:$value")
         }
+    }
+
+    // Wywołania z SettingsActivity są na głównym wątku. Osobny callback nie
+    // nadpisuje pól czujników podczas odświeżania statusu GSM.
+    fun readSimConfiguration(done: (SimConfig?) -> Unit) {
+        val gatt = bluetoothGatt
+        if (gatt == null || !isConnected || !configReady) { done(null); return }
+        enqueue(GattOp(OpKind.READ, simOnly = true, done = { ok ->
+            done(if (ok && gatt === bluetoothGatt) lastSimConfig else null)
+        }))
+    }
+
+    fun saveSimConfiguration(
+        apn: String, username: String, password: String, pin: String,
+        network: Int, auth: Int, replacePassword: Boolean, done: (Boolean) -> Unit
+    ) {
+        if (!validSimApn(apn) || !validSimCredential(username) || !validSimCredential(password) ||
+            !validSimPin(pin) || network !in 0..4 || auth !in 0..3 ||
+            (!replacePassword && password.isNotEmpty())) { done(false); return }
+        val payload = listOf(apn, username, password, pin, network.toString(), auth.toString(),
+            if (replacePassword) "1" else "0").joinToString("|")
+        // 4 bajty prefiksu + 16 danych = max 20 bajtów zapisu ATT.
+        val commands = listOf("SIM:BEGIN") + payload.chunked(16).map { "SIM+$it" } + "SIM:APPLY"
+        runSimTransaction(commands, done)
+    }
+
+    fun resetSimConfiguration(done: (Boolean) -> Unit) = runSimTransaction(listOf("SIM:RESET"), done)
+
+    private fun runSimTransaction(commands: List<String>, done: (Boolean) -> Unit) {
+        val gatt = bluetoothGatt
+        if (gatt == null || !isConnected || !configReady || simTransactionPending || lastSimConfig == null) {
+            done(false); return
+        }
+        simTransactionPending = true
+        fun finish(ok: Boolean) {
+            simTransactionPending = false
+            done(ok)
+        }
+        fun step(index: Int) {
+            if (gatt !== bluetoothGatt || !isConnected || !configReady) { finish(false); return }
+            if (index == commands.size) { finish(true); return }
+            enqueue(GattOp(OpKind.WRITE, commands[index]) { ok ->
+                if (ok) step(index + 1)
+                else if (gatt === bluetoothGatt && isConnected && configReady) {
+                    enqueue(GattOp(OpKind.WRITE, "SIM:CANCEL") { finish(false) })
+                } else finish(false)
+            })
+        }
+        step(0)
     }
 
     fun readConfiguration() {

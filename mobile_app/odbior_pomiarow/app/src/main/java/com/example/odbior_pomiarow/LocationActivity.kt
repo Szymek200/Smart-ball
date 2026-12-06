@@ -8,7 +8,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.*
-import org.eclipse.paho.client.mqttv3.*
 import org.json.JSONObject
 import org.osmdroid.config.Configuration
 import org.osmdroid.util.GeoPoint
@@ -18,10 +17,6 @@ import org.osmdroid.views.overlay.CopyrightOverlay
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 
 class LocationActivity : AppCompatActivity() {
-
-    private lateinit var mqttClient: MqttClient
-    private val BROKER_URI = "tcp://broker.emqx.io:1883"
-    private val MQTT_LOCATION_TOPIC = "esp32/device/location"
 
     private lateinit var mapView: MapView
     private lateinit var tvCoordinates: TextView
@@ -121,108 +116,39 @@ class LocationActivity : AppCompatActivity() {
         }
 
         // Inicjalizujemy MQTT (przyda się od razu jeśli brak BLE, lub w razie jego zerwania + do obsługi buzera)
-        setupMqttClient()
+        MqttManager.start()
     }
 
     private fun handleBleStateChange(isBleConnected: Boolean) {
         if (isBleConnected) {
             Toast.makeText(this, "Połączono BLE – przełączono lokalizację na BLE", Toast.LENGTH_SHORT).show()
             // Opcjonalnie: odsubskrybuj lokalizację z MQTT, żeby nie zużywać pakietów w tle
-            toggleMqttLocationSubscription(subscribe = false)
+            MqttManager.refreshLocationSubscription()
         } else {
             Toast.makeText(this, "Rozłączono BLE – przełączono lokalizację na GSM", Toast.LENGTH_SHORT).show()
             tvCoordinates.text = "Utracono BLE. Oczekiwanie na pakiety z GSM..."
-            toggleMqttLocationSubscription(subscribe = true)
+            MqttManager.refreshLocationSubscription()
         }
     }
 
     override fun onResume() {
         super.onResume()
         mapView.onResume()
+        MqttManager.setLocationListener { payload ->
+            if (!BleManager.isConnected && !isDestroyed) {
+                try {
+                    val json = JSONObject(payload)
+                    updateMapPosition(json.getDouble("lat").toFloat(), json.getDouble("lon").toFloat(),
+                        json.getInt("fix") == 1, source = "GSM")
+                } catch (e: Exception) { Log.e("SMART_BALL", "MQTT: błąd JSON", e) }
+            }
+        }
     }
 
     override fun onPause() {
+        MqttManager.setLocationListener(null)
         mapView.onPause()
         super.onPause()
-    }
-
-    private fun toggleMqttLocationSubscription(subscribe: Boolean) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                if (::mqttClient.isInitialized && mqttClient.isConnected) {
-                    if (subscribe) {
-                        mqttClient.subscribe(MQTT_LOCATION_TOPIC, 0)
-                        Log.d("SMART_BALL", "MQTT: Zasubskrybowano lokalizację GSM")
-                    } else {
-                        mqttClient.unsubscribe(MQTT_LOCATION_TOPIC)
-                        Log.d("SMART_BALL", "MQTT: Odsubskrybowano lokalizację GSM (aktywne BLE)")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("SMART_BALL", "Błąd zmiany subskrypcji MQTT", e)
-            }
-        }
-    }
-
-    private fun setupMqttClient() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                System.setProperty("java.net.preferIPv4Stack", "true")
-
-                val clientId = MqttClient.generateClientId()
-                mqttClient = MqttClient(BROKER_URI, clientId, org.eclipse.paho.client.mqttv3.persist.MemoryPersistence())
-
-                mqttClient.setCallback(object : MqttCallback {
-                    override fun connectionLost(cause: Throwable?) {
-                        Log.e("SMART_BALL", "MQTT: Połączenie zerwane!", cause)
-                    }
-
-                    override fun messageArrived(topic: String?, message: MqttMessage?) {
-                        // KLUCZOWY WARUNEK: Jeśli BLE jest połączone, całkowicie ignorujemy lokalizację z GSM
-                        if (BleManager.isConnected) {
-                            return
-                        }
-
-                        val payload = String(message?.payload ?: ByteArray(0))
-                        if (topic == MQTT_LOCATION_TOPIC && message != null) {
-                            runOnUiThread {
-                                // Podwójne sprawdzenie w wątku UI na wypadek wyścigu wątków
-                                if (BleManager.isConnected) return@runOnUiThread
-
-                                try {
-                                    val json = JSONObject(payload)
-                                    val lat = json.getDouble("lat").toFloat()
-                                    val lon = json.getDouble("lon").toFloat()
-                                    val fix = json.getInt("fix") == 1
-
-                                    updateMapPosition(lat, lon, fix, source = "GSM")
-                                } catch (e: Exception) {
-                                    Log.e("SMART_BALL", "MQTT Błąd parsowania JSON-a!", e)
-                                }
-                            }
-                        }
-                    }
-
-                    override fun deliveryComplete(token: IMqttDeliveryToken?) {}
-                })
-
-                val options = MqttConnectOptions().apply {
-                    isCleanSession = true
-                    isAutomaticReconnect = true // Warto dodać automatyczne wznawianie przy zaniku internetu
-                }
-                mqttClient.connect(options)
-
-                // Subskrybujemy temat lokalizacji TYLKO wtedy, gdy w momencie połączenia z brokerem nie ma BLE
-                if (!BleManager.isConnected) {
-                    mqttClient.subscribe(MQTT_LOCATION_TOPIC, 0)
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@LocationActivity, "Brak BLE – aktywna lokalizacja GSM", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("SMART_BALL", "Błąd inicjalizacji MQTT", e)
-            }
-        }
     }
 
     private fun updateMapPosition(lat: Float, lon: Float, fix: Boolean, source: String) {
@@ -276,13 +202,11 @@ class LocationActivity : AppCompatActivity() {
     }
 
     private fun sendBuzzerRequestMqtt(turnOn: Boolean) {
-        if (::mqttClient.isInitialized && mqttClient.isConnected) {
-            val messageText = if (turnOn) "PLAY" else "STOP"
-            val message = MqttMessage(messageText.toByteArray()).apply { qos = 1 }
-            mqttClient.publish("esp32/device/audio", message)
-            Toast.makeText(this, "Brak BLE. Wysłano przez GSM (MQTT)", Toast.LENGTH_SHORT).show()
-        } else {
-            Toast.makeText(this, "Brak połączenia BLE oraz sieciowego z brokerem GSM!", Toast.LENGTH_SHORT).show()
+        MqttManager.sendBuzzer(turnOn) { success ->
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, if (success) "Wysłano polecenie przez MQTT"
+                else "Nie udało się wysłać polecenia przez MQTT", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -295,13 +219,6 @@ class LocationActivity : AppCompatActivity() {
         mapView.onDetach()
 
         scope.cancel()
-        try {
-            if (::mqttClient.isInitialized && mqttClient.isConnected) {
-                mqttClient.disconnect()
-                mqttClient.close()
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        // Klient MQTT należy do procesu, nie do ekranu mapy.
     }
 }

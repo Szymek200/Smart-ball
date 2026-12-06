@@ -4,6 +4,12 @@ import android.os.Bundle
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Toast
+import android.widget.TextView
+import android.widget.Spinner
+import android.widget.ArrayAdapter
+import android.widget.CheckBox
+import android.os.Handler
+import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.PreferenceManager
 import android.content.SharedPreferences
@@ -20,6 +26,26 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var etBallMass: EditText
     private lateinit var etAirThreshold: EditText
     private lateinit var etMinSpin: EditText
+
+    private lateinit var etSimApn: EditText
+    private lateinit var etSimUsername: EditText
+    private lateinit var etSimPassword: EditText
+    private lateinit var etSimPin: EditText
+    private lateinit var cbSimPassword: CheckBox
+    private lateinit var spSimNetwork: Spinner
+    private lateinit var spSimAuth: Spinner
+    private lateinit var tvSimStatus: TextView
+    private lateinit var tvSimPasswordState: TextView
+    private lateinit var btnSaveSim: Button
+    private lateinit var btnResetSim: Button
+    private lateinit var btnReadSim: Button
+    private var settingsListener: ((String) -> Unit)? = null
+    private var simLoaded = false
+    private var simBusy = false
+    private var simPolling = false
+    private var simPollCount = 0
+    private val simHandler = Handler(Looper.getMainLooper())
+    private val simPoll = Runnable { readSim(false) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,7 +89,7 @@ class SettingsActivity : AppCompatActivity() {
         val btnBack = findViewById<Button>(R.id.btnBackFromSettings)
 
         // 6. Podpięcie nasłuchiwania na dane odczytane przez BLE
-        BleManager.onDataReceivedListener = { response ->
+        settingsListener = { response ->
             runOnUiThread {
                 if (response.startsWith("CFG:")) {
                     // Format ramki: "CFG:wakeup:sleep:idle:hit"
@@ -85,6 +111,8 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
+        BleManager.onDataReceivedListener = settingsListener
+
         findViewById<Button>(R.id.btnClearCache).setOnClickListener {
             android.app.AlertDialog.Builder(this)
                 .setTitle("Wyczyść historię spoza treningów")
@@ -104,6 +132,7 @@ class SettingsActivity : AppCompatActivity() {
 
         // Pobierz aktualną konfigurację sprzętową po wejściu w widok
         fetchCurrentSettings()
+        setupSimSettings()
 
         // 7. Obsługa parametrów BLE (wysyłanych do urządzenia ORAZ zapisywanych lokalnie z przedrostkiem ESP_)
 
@@ -189,6 +218,179 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         btnBack.setOnClickListener { finish() }
+    }
+
+    private fun setupSimSettings() {
+        etSimApn = findViewById(R.id.etSimApn)
+        etSimUsername = findViewById(R.id.etSimUsername)
+        etSimPassword = findViewById(R.id.etSimPassword)
+        etSimPin = findViewById(R.id.etSimPin)
+        cbSimPassword = findViewById(R.id.cbSimPassword)
+        spSimNetwork = findViewById(R.id.spSimNetwork)
+        spSimAuth = findViewById(R.id.spSimAuth)
+        tvSimStatus = findViewById(R.id.tvSimStatus)
+        tvSimPasswordState = findViewById(R.id.tvSimPasswordState)
+        btnSaveSim = findViewById(R.id.btnSaveSim)
+        btnResetSim = findViewById(R.id.btnResetSim)
+        btnReadSim = findViewById(R.id.btnReadSim)
+
+        fun adapter(items: List<String>) = ArrayAdapter(this, android.R.layout.simple_spinner_item, items).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spSimNetwork.adapter = adapter(listOf("LTE-M + NB-IoT", "Tylko LTE-M", "Tylko NB-IoT", "Tylko GSM / 2G", "Automatyczny (GSM / LTE)"))
+        spSimAuth.adapter = adapter(listOf("Brak", "PAP", "CHAP", "PAP lub CHAP"))
+        cbSimPassword.setOnCheckedChangeListener { _, checked ->
+            etSimPassword.isEnabled = checked && !simBusy && simLoaded
+            if (!checked) etSimPassword.text.clear()
+        }
+        btnReadSim.setOnClickListener { readSim(true) }
+        btnSaveSim.setOnClickListener { saveSim() }
+        btnResetSim.setOnClickListener {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Przywrócić Orange IoT?")
+                .setMessage("Zapisze APN iot, użytkownika iot, PAP i LTE-M/NB-IoT. Hasło zostanie wyczyszczone. GSM uruchomi się ponownie, jeśli jest aktywne.")
+                .setNegativeButton("Anuluj", null)
+                .setPositiveButton("Przywróć") { _, _ ->
+                    if (!simLoaded || simBusy) return@setPositiveButton
+                    beginSimSave { done -> BleManager.resetSimConfiguration(done) }
+                }.show()
+        }
+        updateSimControls()
+        readSim(true)
+    }
+
+    private fun updateSimControls() {
+        val edit = simLoaded && !simBusy
+        btnReadSim.isEnabled = !simBusy
+        btnSaveSim.isEnabled = edit
+        btnResetSim.isEnabled = edit
+        etSimApn.isEnabled = edit
+        etSimUsername.isEnabled = edit
+        etSimPin.isEnabled = edit
+        spSimNetwork.isEnabled = edit
+        spSimAuth.isEnabled = edit
+        cbSimPassword.isEnabled = edit
+        etSimPassword.isEnabled = edit && cbSimPassword.isChecked
+    }
+
+    private fun showSimStatus(config: BleManager.SimConfig) {
+        val state = when (config.status) {
+            "OFF" -> "GSM wyłączone (uśpienie)"
+            "PENDING" -> "Profil zapisany – oczekuje na uruchomienie GSM"
+            "STARTING" -> "Uruchamianie modemu"
+            "AT_ERROR" -> "Błąd komunikacji z modemem"
+            "PIN_REQUIRED" -> "Karta wymaga PIN-u – wpisz aktualny kod i zapisz"
+            "PIN_FAILED" -> "PIN odrzucony lub brak potwierdzenia. Sprawdź kod; nie ponawiaj w ciemno."
+            "PUK_REQUIRED" -> "Karta wymaga PUK – odblokuj ją poza piłką"
+            "SIM_NOT_READY" -> "Karta SIM niedostępna lub niegotowa"
+            "CONFIGURING" -> "Konfigurowanie modemu"
+            "CONFIG_ERROR" -> "Błąd konfiguracji komend AT"
+            "REGISTERING" -> "Rejestracja w sieci"
+            "NETWORK_ERROR" -> "Brak rejestracji – sprawdź APN, tryb sieci i zasięg"
+            "PPP" -> "Zestawianie PPP"
+            "PPP_ERROR" -> "Nie udało się zestawić PPP / uzyskać IP"
+            "PPP_AUTH_ERROR" -> "Błąd lub brak obsługi uwierzytelniania PPP w ESP-IDF"
+            "MQTT_WAIT" -> "PPP uzyskało IP przy starcie; oczekiwanie na MQTT"
+            "MQTT_ERROR" -> "Błąd uruchomienia MQTT"
+            else -> "Nieznany stan GSM"
+        }
+        val connection = if (config.mqttConnected && config.status == "MQTT_WAIT") "GSM / MQTT: połączono" else "$state\nMQTT: ${if (config.mqttConnected) "poprzednia sesja" else "rozłączono"}"
+        tvSimStatus.text = "$connection\nOperator (ostatni odczyt): ${config.operatorName}"
+        tvSimPasswordState.text = if (config.hasPassword) "Hasło APN: zapisane w ESP32 (ukryte)" else "Hasło APN: brak"
+    }
+
+    private fun readSim(fillFields: Boolean) {
+        if (isDestroyed || isFinishing || simBusy || simPolling) return
+        simHandler.removeCallbacks(simPoll)
+        simPolling = true
+        BleManager.readSimConfiguration { config ->
+            simPolling = false
+            if (isDestroyed || isFinishing) return@readSimConfiguration
+            if (config == null) {
+                simLoaded = false
+                tvSimStatus.text = "Brak odczytu SIM. Połącz BLE i odśwież; wymagane nowe firmware."
+                updateSimControls()
+                return@readSimConfiguration
+            }
+            if (fillFields || !simLoaded) {
+                etSimApn.setText(config.apn)
+                etSimUsername.setText(config.username)
+                spSimNetwork.setSelection(config.network)
+                spSimAuth.setSelection(config.auth)
+                cbSimPassword.isChecked = false
+                etSimPassword.text.clear()
+                etSimPin.text.clear()
+            }
+            simLoaded = true
+            showSimStatus(config)
+            updateSimControls()
+            // Po zapisie odświeżamy tylko status, bez nadpisywania edytowanych pól.
+            if (simPollCount > 0) {
+                simPollCount--
+                simHandler.postDelayed(simPoll, 4000L)
+            }
+        }
+    }
+
+    private fun saveSim() {
+        if (!simLoaded || simBusy) return
+        val apn = etSimApn.text.toString().trim()
+        val username = etSimUsername.text.toString()
+        val replace = cbSimPassword.isChecked
+        val password = if (replace) etSimPassword.text.toString() else ""
+        val pin = etSimPin.text.toString()
+        if (!BleManager.validSimApn(apn)) { etSimApn.error = "Wpisz poprawny APN (1–100 znaków)"; return }
+        if (!BleManager.validSimCredential(username)) { etSimUsername.error = "Nieobsługiwane znaki lub długość >64"; return }
+        if (!BleManager.validSimCredential(password)) { etSimPassword.error = "Nieobsługiwane znaki lub długość >64"; return }
+        if (!BleManager.validSimPin(pin)) { etSimPin.error = "PIN: 4–8 cyfr lub puste pole"; return }
+        val network = spSimNetwork.selectedItemPosition
+        val auth = spSimAuth.selectedItemPosition
+        if (pin.isNotEmpty()) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Jednorazowy PIN")
+                .setMessage("Kod zostanie użyty najwyżej raz przy uruchomieniu modemu, tylko gdy karta wymaga PIN-u. Sprawdź poprawność kodu, aby nie zablokować SIM.")
+                .setNegativeButton("Anuluj", null)
+                .setPositiveButton("Zapisz") { _, _ ->
+                    if (!simBusy) beginSimSave { done -> BleManager.saveSimConfiguration(apn, username, password, pin, network, auth, replace, done) }
+                }.show()
+        } else beginSimSave { done -> BleManager.saveSimConfiguration(apn, username, password, pin, network, auth, replace, done) }
+    }
+
+    private fun beginSimSave(send: ((Boolean) -> Unit) -> Unit) {
+        if (simBusy || simPolling) {
+            Toast.makeText(this, "Trwa odczyt – spróbuj ponownie", Toast.LENGTH_SHORT).show()
+            return
+        }
+        simHandler.removeCallbacks(simPoll)
+        simPollCount = 0
+        simBusy = true
+        tvSimStatus.text = "Zapisywanie profilu w ESP32…"
+        updateSimControls()
+        send { ok ->
+            simBusy = false
+            if (!isDestroyed && !isFinishing) {
+                etSimPin.text.clear()
+                etSimPassword.text.clear()
+                cbSimPassword.isChecked = false
+                updateSimControls()
+                if (ok) {
+                    tvSimStatus.text = "Zapis NVS potwierdzony. GSM zastosuje profil."
+                    Toast.makeText(this, "Zapisano konfigurację SIM w ESP32", Toast.LENGTH_SHORT).show()
+                    simPollCount = 60
+                    readSim(true)
+                } else {
+                    tvSimStatus.text = "Brak potwierdzenia zapisu. Odczytaj profil przed ponowieniem."
+                    simLoaded = false
+                    updateSimControls()
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        simHandler.removeCallbacksAndMessages(null)
+        if (BleManager.onDataReceivedListener === settingsListener) BleManager.onDataReceivedListener = null
+        super.onDestroy()
     }
 
     private fun fetchCurrentSettings() {

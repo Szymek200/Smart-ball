@@ -10,7 +10,7 @@ object HistoryCacheManager {
     @Volatile var nonSessionClearVersion = 0L
         private set
 
-    // Publiczna lista (tylko do odczytu) dla widoków
+    // publiczna lista (tylko do odczytu) dla widoków
     val history: List<HistoryEntry>
         get() = synchronized(this) { _history.toList() }
 
@@ -19,21 +19,17 @@ object HistoryCacheManager {
             eventId = entry.eventId ?: java.util.UUID.randomUUID().toString(),
             statistics = entry.statistics ?: MetricsCalculator.calculateEventStatistics(entry)
         )
-        // Only the small in-memory mutation holds the UI-visible lock.
         synchronized(this) {
             _history.addFirst(enriched)
             if (_history.size > MAX_CACHE_ENTRIES) _history.removeLast()
         }
 
-        // 2. Automatyczny zapis na dysk, jeśli trwa jakakolwiek sesja
+        // automatyczny zapis na dysk, jesli trwa jakakolwiek sesja
         SessionManager.saveEventToSession(enriched)
         return enriched
     }
 
-    // Ta funkcja jest potrzebna dla HistoryActivity do wczytywania historycznych sesji z pliku
 
-
-    // Usuń wyłącznie zakończone zderzenia spoza treningów.
     @Synchronized
     fun clearNonSessionHits(): Int {
         val before = _history.size
@@ -45,7 +41,6 @@ object HistoryCacheManager {
         return before - _history.size
     }
 
-    // Clear only events whose received samples have no training identity.
     @Synchronized
     fun clearNonSessionEvents(): Int {
         val before = _history.size

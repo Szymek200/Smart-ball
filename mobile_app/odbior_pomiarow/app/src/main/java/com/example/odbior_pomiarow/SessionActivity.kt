@@ -39,7 +39,6 @@ class SessionActivity : AppCompatActivity() {
                 btnToggleSession.isEnabled = false
                 btnToggleSession.text = "ZAPISYWANIE TRENINGU..."
                 BleManager.stopSessionAsync {
-                    // Session files and statistics are now closed. BLE commands stay on main.
                     if (!isDestroyed && !isFinishing) {
                         updateSessionUIState()
                         refreshSessionsList()
@@ -156,7 +155,7 @@ class SessionActivity : AppCompatActivity() {
                 textSize = 15f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(Color.BLACK)
-                setPadding(0, 0, 0, 12) // Dodano mały odstęp pod tytułem
+                setPadding(0, 0, 0, 12)
             }
 
             val buttonsLayout = LinearLayout(this).apply {
@@ -221,7 +220,6 @@ class SessionActivity : AppCompatActivity() {
         }
     }
 
-    // Funkcja do wyświetlania potwierdzenia i usuwania folderu
     private fun showDeleteConfirmationDialog(folder: File) {
         AlertDialog.Builder(this)
             .setTitle("Usunięcie treningu")
@@ -230,7 +228,7 @@ class SessionActivity : AppCompatActivity() {
                 if (BleManager.sessionTransitionPending || folder.name == SessionManager.currentSessionFolderName) {
                     Toast.makeText(this, "Nie można usunąć trwającej sesji!", Toast.LENGTH_SHORT).show()
                 } else {
-                    // Usuwa folder wraz ze wszystkimi plikami w środku
+
                     val deleted = folder.deleteRecursively()
                     if (deleted) {
                         Toast.makeText(this, "Trening został usunięty.", Toast.LENGTH_SHORT).show()
@@ -240,7 +238,7 @@ class SessionActivity : AppCompatActivity() {
                     }
                 }
             }
-            .setNegativeButton("ANULUJ", null) // Anuluj po prostu zamyka okno
+            .setNegativeButton("ANULUJ", null)
             .show()
     }
 }

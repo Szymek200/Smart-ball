@@ -31,8 +31,7 @@ object BleManager {
     private val flightBuffer = mutableListOf<SampleData>()
     private val hitBuffer = mutableListOf<SampleData>()
     private var hitTrigger: SampleData? = null
-    // One FIFO worker owns all measurement buffers, event calculations and session writes.
-    // The short ingress lock only protects enqueue order; it never covers disk or metrics.
+
     private val ingressLock = Any()
     private val telemetryWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "SmartBall-Telemetry")
@@ -62,7 +61,6 @@ object BleManager {
         }
     }
 
-    // Copy bytes before returning from the Bluetooth callback. No disk or UI here.
     private fun enqueuePacket(gatt: BluetoothGatt?, bytes: ByteArray) {
         val receivedAt = System.currentTimeMillis()
         val queuedAt = SystemClock.elapsedRealtime()
@@ -85,10 +83,7 @@ object BleManager {
         }
     }
 
-    // Latest-only UI mailbox: at most one scheduled render, no growing UI queue.
-    // Every packet is still processed and stored by the telemetry worker.
     private fun publishUi(frame: UiFrame) {
-        // Keep a HIT marker until one render can display it; coalesce other samples.
         while (true) {
             val previous = uiPending.get()
             if (previous?.type == 1 && previous.generation == frame.generation && frame.type != 1) break
@@ -116,7 +111,6 @@ object BleManager {
         }
     }
 
-    // Main-thread API. Session boundaries share the same FIFO as received packets.
     fun startSessionAsync(context: Context, name: String, done: (Result<String>) -> Unit) {
         if (sessionTransitionPending) {
             done(Result.failure(IllegalStateException("Trwa zmiana sesji")))
@@ -139,9 +133,9 @@ object BleManager {
         }
     }
     private var sampleSessionId: String? = null
-    private const val HIT_SAMPLE_MS = 30L // config_sensor_loop_ms in firmware
+    private const val HIT_SAMPLE_MS = 30L // config_sensor_loop_ms w firmware
     private const val MAX_HIT_SAMPLES = 201
-    private const val NORMAL_SAMPLE_MS = 150L // firmware sends every fifth sample
+    private const val NORMAL_SAMPLE_MS = 150L // firmware wysyla co 5 probke
     private const val MAX_BUFFER_SIZE = 12000
     var onHitEventReceivedListener: ((HistoryEntry) -> Unit)? = null
 
@@ -175,7 +169,7 @@ object BleManager {
     var onDataReceivedListener: ((String) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean) -> Unit)? = null
 
-    // Wszystkie operacje GATT (CCCD, READ, WRITE) są serializowane na głównym wątku.
+    // Wszystkie operacje GATT (CCCD, READ, WRITE) sa serializowane na glownym watku
     private val handler = Handler(Looper.getMainLooper())
     private enum class OpKind { CCCD, READ, WRITE }
     private class GattOp(
@@ -210,12 +204,12 @@ object BleManager {
         return SimConfig(t[7], t[8], network, auth, t[11] == "1", t[12], t[13] == "1", t[14])
     }
 
-    // ASCII bez separatorów protokołu i znaków mogących przerwać argument AT.
+    // ASCII bez separatorow protokolu i znakow mogących przerwac argument AT.
     fun validSimApn(value: String) = value.matches(Regex("[A-Za-z0-9._-]{1,100}"))
     fun validSimCredential(value: String) = value.length <= 64 &&
         value.all { it.code in 32..126 && it != '"' && it != '\\' && it != '|' && it != ':' }
     fun validSimPin(value: String) = value.isEmpty() || value.matches(Regex("[0-9]{4,8}"))
-    // All connection setup fields are owned by the main looper.
+
     private var connecting = false
     private var discoveryStarted = false
     @Volatile private var firstNotification = true
@@ -408,7 +402,6 @@ object BleManager {
         handler.postDelayed({
             if (activeOp === op && bluetoothGatt === gatt) {
                 Log.e(TAG, "Timeout GATT: ${op.kind}; zamykam połączenie")
-                // Nie przechodzimy do następnego zapisu: spóźniony callback mógłby go potwierdzić.
                 retryLink()
             }
         }, 8000)
@@ -422,7 +415,6 @@ object BleManager {
         pumpQueue()
     }
 
-    // Called by the history/settings UI. Never delete active training buffers.
     fun clearNonSessionHistory(done: (Int?) -> Unit) {
         enqueueWork {
             val removed = if (SessionManager.isSessionActive) null else {
@@ -737,7 +729,6 @@ object BleManager {
                         lastAwakeConfirmed = awake
                         sharedPrefs?.edit()?.putString("SMARTBALL_DEVICE_ADDRESS", gatt.device.address)?.apply()
                         if (initialConfigRead) {
-                            // Po zakończeniu treningu offline nie wysyłamy automatycznie OFF.
                             if (!SessionManager.isSessionActive) manualAwake = awake
                             initialConfigRead = false
                         }
@@ -812,7 +803,6 @@ object BleManager {
             val voltage = if (hasBattery) buffer.float else latestBatteryVoltage
             val percent = if (hasBattery) buffer.float else latestBatteryPercent
 
-            // PRE is historical. Display NORMAL, HIT, POST and END at up to 20 Hz.
             if (type != 2 && generation == linkGeneration) {
                 latestLat = lat
                 latestLon = lon
@@ -844,16 +834,13 @@ object BleManager {
         }
     }
 
-    // Telemetry worker only. PRE and POST are not separate events.
     private fun processEventSample(type: Int, sample: SampleData) {
         when (type) {
             0 -> {
-                // Recover if the last POST packet was lost.
                 if (hitTrigger != null) finishHit(false) else hitBuffer.clear()
                 if (flightBuffer.size < MAX_BUFFER_SIZE) flightBuffer.add(sample)
             }
             2 -> {
-                // A new PRE block also terminates an unfinished previous event.
                 if (hitTrigger != null) finishHit(false)
                 if (hitBuffer.size < MAX_HIT_SAMPLES - 1) hitBuffer.add(sample)
             }
@@ -867,7 +854,6 @@ object BleManager {
                 hitBuffer.add(sample)
             }
             3, 4 -> {
-                // Without the actual HIT marker, do not manufacture a shot.
                 if (hitTrigger == null) {
                     hitBuffer.clear()
                     return
@@ -881,7 +867,6 @@ object BleManager {
 
     private fun finishFlight(hitTimestamp: Long) {
         if (flightBuffer.isEmpty()) return
-        // Normal telemetry is downsampled by five in the supplied firmware.
         val airCount = flightBuffer.count {
             val mag = kotlin.math.sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble())
             mag < MetricsCalculator.airThresholdMg
@@ -909,7 +894,6 @@ object BleManager {
         val peakMg = samples.maxOf {
             kotlin.math.sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
         }
-        // Approximate span of the recorded window, NOT actual contact time.
         val durationMs = (samples.size - 1) * HIT_SAMPLE_MS
         val entry = HistoryEntry(EntryType.HIT, Date(trigger.timestamp),
             durationMs, samples, peakMg)
@@ -922,15 +906,12 @@ object BleManager {
 
     fun applyMasterConfiguration(sharedPrefs: SharedPreferences) {
         if (!isConnected) return
-        // Tylko istniejące parametry sensora, nigdy AWAKE.
         for (key in listOf("ESP_WAKE_THS", "ESP_SLEEP_THS", "ESP_IDLE_TIME", "ESP_HIT_THS")) {
             val value = sharedPrefs.all[key] ?: continue
             sendCommand("CMD:${key.removePrefix("ESP_")}:$value")
         }
     }
 
-    // Wywołania z SettingsActivity są na głównym wątku. Osobny callback nie
-    // nadpisuje pól czujników podczas odświeżania statusu GSM.
     fun readSimConfiguration(done: (SimConfig?) -> Unit) {
         val gatt = bluetoothGatt
         if (gatt == null || !isConnected || !configReady) { done(null); return }
@@ -948,7 +929,7 @@ object BleManager {
             (!replacePassword && password.isNotEmpty())) { done(false); return }
         val payload = listOf(apn, username, password, pin, network.toString(), auth.toString(),
             if (replacePassword) "1" else "0").joinToString("|")
-        // 4 bajty prefiksu + 16 danych = max 20 bajtów zapisu ATT.
+
         val commands = listOf("SIM:BEGIN") + payload.chunked(16).map { "SIM+$it" } + "SIM:APPLY"
         runSimTransaction(commands, done)
     }
@@ -985,8 +966,6 @@ object BleManager {
         }
     }
 
-    // Zachowuje dotychczasowe API: true oznacza przyjęcie do kolejki, nie ACK.
-    // Wywołania z LocationActivity mogą pochodzić z Dispatchers.IO.
     fun sendCommand(command: String): Boolean {
         val gatt = bluetoothGatt ?: return false
         if (!isConnected || !configReady || command.startsWith("CMD:AWAKE:")) return false
@@ -998,7 +977,7 @@ object BleManager {
         return true
     }
 
-    // Wyłącznie ta funkcja steruje AWAKE. Sukces pochodzi z odpowiedzi GATT.
+
     fun setAwake(enabled: Boolean, onResult: (Boolean) -> Unit = {}) {
         if (!awakeReady || (!enabled && SessionManager.isSessionActive)) {
             onResult(false)

@@ -36,18 +36,14 @@ object SessionManager {
     @Volatile var isSessionActive = false
         private set
 
-    /**
-     * Zwraca główny katalog, w którym przechowywane są wszystkie sesje.
-     */
+
     fun getSessionsBaseDir(context: Context): File {
         val baseDir = File(context.getExternalFilesDir(null), SESSIONS_DIR_NAME)
         if (!baseDir.exists()) baseDir.mkdirs() //creates tree of folders
         return baseDir
     }
 
-    /**
-     * Rozpoczyna nową sesję – tworzy folder i plik CSV na pomiary.
-     */
+
     @Synchronized
     fun startNewSession(context: Context, sessionName: String): String {
         check(!isSessionActive)
@@ -85,6 +81,7 @@ object SessionManager {
             File(folder, "metadata.json").writeText(
                 GsonBuilder().setPrettyPrinting().create().toJson(metadata)
             )
+
             sessionWriter = File(folder, "telemetry_data.csv").bufferedWriter()
             sessionWriter!!.write("Timestamp,H3_AX,H3_AY,H3_AZ,IMU_AX,IMU_AY,IMU_AZ,IMU_GX,IMU_GY,IMU_GZ,Lat,Lon,Fix,SampleID,PacketType\n")
             sessionWriter!!.flush()
@@ -97,6 +94,7 @@ object SessionManager {
             activeSessionFolder = folder
             currentSessionFolderName = folderName
             isSessionActive = true
+
             return folderName
         } catch (e: Exception) {
             stopCurrentSession()
@@ -109,7 +107,7 @@ object SessionManager {
     fun saveEventToSession(entry: HistoryEntry) {
         val sessionId = activeSessionId ?: return
         if (!isSessionActive || eventsWriter == null || entry.samples.isEmpty()) return
-        // Never attach an event from a previous training to the current CSV.
+
         if (entry.samples.any { it.sessionId != sessionId }) return
         try {
             val json = gson.toJsonTree(entry).asJsonObject
@@ -117,7 +115,7 @@ object SessionManager {
             json.addProperty("schemaVersion", 2)
             json.addProperty("sampleCount", entry.samples.size)
             json.addProperty("sessionId", sessionId)
-            // Commit CSV rows before publishing a JSONL record that references them.
+
             try {
                 sessionWriter?.flush()
                 rowsSinceFlush = 0
@@ -130,7 +128,7 @@ object SessionManager {
                 json.remove("samples")
                 json.add("sampleIds", gson.toJsonTree(ids))
             } else {
-                // Preserve data if a CSV write failed; never create dangling references.
+
                 json.addProperty("embeddedSamplesFallback", true)
             }
             eventsWriter!!.write(gson.toJson(json) + "\n")
@@ -140,7 +138,6 @@ object SessionManager {
         }
     }
 
-    // Return the session identity and the ID of the successfully written row.
     @Synchronized
     fun logSampleToCurrentSession(
         h3x: Float, h3y: Float, h3z: Float,
@@ -170,9 +167,7 @@ object SessionManager {
         }
     }
 
-    /**
-     * Kończy obecną sesję i zamyka strumień pliku.
-     */
+
     @Synchronized
     fun stopCurrentSession() {
         val folder = activeSessionFolder
@@ -194,7 +189,6 @@ object SessionManager {
             activeSessionId = null
             activeSessionFolder = null
         }
-        // Only saved events from this session, not the 500-entry RAM cache.
         if (folder != null) {
             try {
                 generateSessionStatistics(folder, endedAt)
@@ -211,7 +205,6 @@ object SessionManager {
         val start = metadata.get("startTime").asLong
         val sessionId = metadata.get("sessionId").asString
 
-        // Aggregate only persisted metrics; no CSV reading or recalculation.
         var totalHits = 0
         var totalFlights = 0
         var eventsWithStatistics = 0
@@ -249,7 +242,6 @@ object SessionManager {
         fun sum(data: List<Double>): Double? = data.takeIf { it.isNotEmpty() }?.sum()
 
         val impacts = values(hitStats) { it.peakImpactG }
-        // The current velocity estimator uses zero as a failure/no-estimate value.
         val validVelocities = hitStats.filter {
             val speed = it.exitVelocityKmH
             speed != null && speed.isFinite() && speed > 0f
@@ -262,7 +254,6 @@ object SessionManager {
         val contactTimes = hitStats.mapNotNull { it.contactTimeMs?.toDouble() }
         val smash = values(hitStats) { it.smashFactor }
 
-        // Same consistency formula as MetricsCalculator, using saved peaks in g.
         val consistency = if (impacts.size >= 3) {
             val avg = impacts.average()
             val variance = impacts.map { (it - avg) * (it - avg) }.average()
@@ -310,7 +301,6 @@ object SessionManager {
         Log.i("SESSION_MANAGER", "STATISTICS SAVED: HIT=$totalHits FLIGHT=$totalFlights")
     }
 
-    // Read compact v2 records and legacy records with embedded samples.
     fun loadSessionHistory(folder: File): List<HistoryEntry> {
         val records = mutableListOf<JsonObject>()
         File(folder, "events.jsonl").forEachLine { line ->
@@ -358,7 +348,6 @@ object SessionManager {
         }
     }
 
-    // Export only a closed session. Build the archive off the UI thread.
     fun shareSessionFile(context: Context, sessionFolderName: String) {
         if (BleManager.sessionTransitionPending || (isSessionActive && currentSessionFolderName == sessionFolderName)) {
             Toast.makeText(context, "Najpierw zakończ trening", Toast.LENGTH_SHORT).show()

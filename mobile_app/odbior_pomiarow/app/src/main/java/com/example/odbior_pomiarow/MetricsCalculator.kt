@@ -9,13 +9,13 @@ import kotlin.math.sqrt
 
 object MetricsCalculator {
 
-    // --- Parametry konfiguracyjne (zmienne) ---
+    //  Parametry konfiguracyjne (zmienne)
     @Volatile var ballMassKg: Float = 0.43f
-    @Volatile var hitThresholdG: Float = 3.5f // Domyślnie 3.5G, synchronizowany z parametrem HIT z BLE
-    @Volatile var airThresholdMg: Float = 300f // Próg wykrywania lotu (nieważkości)
-    @Volatile var minSpinThresholdDps: Float = 10.0f // Minimalny próg rotacji
+    @Volatile var hitThresholdG: Float = 3.5f
+    @Volatile var airThresholdMg: Float = 300f
+    @Volatile var minSpinThresholdDps: Float = 10.0f
 
-    const val SAMPLE_TIME_S = 0.030f // nominal firmware sampling period (HIT)
+    const val SAMPLE_TIME_S = 0.030f
     const val GRAVITY_MS2 = 9.81f
 
     private const val PREFS_NAME = "SmartBall_Metrics_Prefs"
@@ -23,9 +23,7 @@ object MetricsCalculator {
     private const val KEY_AIR_THS = "key_air_ths"
     private const val KEY_MIN_SPIN = "key_min_spin"
 
-    /**
-     * Wczytuje lokalne ustawienia kalkulatora z pamięci telefonu
-     */
+
     fun loadPreferences(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         ballMassKg = prefs.getFloat(KEY_BALL_MASS, 0.43f)
@@ -33,9 +31,7 @@ object MetricsCalculator {
         minSpinThresholdDps = prefs.getFloat(KEY_MIN_SPIN, 10.0f)
     }
 
-    /**
-     * Zapisuje parametry algorytmu zmienione w widoku Ustawień
-     */
+
     fun savePreferences(context: Context, mass: Float, airThs: Float, minSpin: Float) {
         ballMassKg = mass
         airThresholdMg = airThs
@@ -49,9 +45,6 @@ object MetricsCalculator {
         }
     }
 
-    /**
-     * Aktualizuje próg uderzenia na podstawie wartości HIT_THS pobranej z ESP32 przez BLE
-     */
     fun updateHitThresholdFromBle(hitThsG: Float) {
         hitThresholdG = hitThsG
     }
@@ -61,10 +54,7 @@ object MetricsCalculator {
         return magnitudeDps / 6.0f
     }
 
-    /**
-     * Określa dominującą oś rotacji oraz jej charakterystykę fizyczną.
-     * Zgodnie z orientacją: Z - pion, Y - oś w poprzek, X - oś wzdłużna.
-     */
+
     fun determineSpinAxisAndMagnus(samples: List<SampleData>): String {
         if (samples.isEmpty()) return "Brak danych"
 
@@ -93,9 +83,7 @@ object MetricsCalculator {
         return airSamplesCount * sampleTimeS
     }
 
-    /**
-     * Oblicza średnią wypadkową prędkość obrotową w stopniach na sekundę (dps).
-     */
+
     fun calculateAverageRotationDps(samples: List<SampleData>): Float {
         if (samples.isEmpty()) return 0f
         return samples.map {
@@ -103,9 +91,7 @@ object MetricsCalculator {
         }.average().toFloat()
     }
 
-    /**
-     * Oblicza średnią prędkość obrotową w obrotach na minutę (RPM).
-     */
+
     fun calculateAverageRotationRPM(samples: List<SampleData>): Float {
         return calculateAverageRotationDps(samples) / 6.0f
     }
@@ -120,11 +106,9 @@ object MetricsCalculator {
         val maxPeakMg = magnitudes.maxOrNull() ?: 0f
         val peakIndex = magnitudes.indexOf(maxPeakMg)
 
-        // Próg uderzenia z BLE przeliczony na mg (1G = 1000 mg)
         val hitPeakThresholdMg = hitThresholdG * 1000f
         if (maxPeakMg < hitPeakThresholdMg || peakIndex == -1) return 0f
 
-        // Dolna granica zderzenia: 50% progu uderzenia lub min 1500 mg
         val collisionBoundaryMg = (hitPeakThresholdMg * 0.5f).coerceAtLeast(1500f)
 
         var hitStartIndex = peakIndex
@@ -140,12 +124,10 @@ object MetricsCalculator {
         val hitSamples = eventSamples.subList(hitStartIndex, hitEndIndex + 1)
         val postFlightSamples = eventSamples.subList(hitEndIndex + 1, eventSamples.size)
 
-        // Kąt wznoszenia w momencie piku (oś Z pionowa)
         val peakSample = eventSamples[peakIndex]
         val horizontalMag = sqrt((peakSample.ax * peakSample.ax + peakSample.ay * peakSample.ay).toDouble()).toFloat()
         val elevationRad = atan2(peakSample.az.toDouble(), horizontalMag.toDouble()).toFloat()
 
-        // Całkowanie wektorowe (grawitację odejmujemy tylko w pionie Z)
         var deltaVx = 0f
         var deltaVy = 0f
         var deltaVz = 0f
@@ -230,7 +212,7 @@ object MetricsCalculator {
                 } else {
                     val velocityMS = calculateExitVelocityFromPacketKmH(entry.samples) / 3.6f
                     0.5f * ballMassKg * velocityMS.pow(2)
-                } // Użycie konfigurowalnej masy piłki
+                }
             }
         }
         return totalEnergy
@@ -248,7 +230,7 @@ object MetricsCalculator {
         return score.coerceIn(0f, 100f).toInt()
     }
 
-    // Snapshot the existing UI metrics at event creation.
+
     fun calculateEventStatistics(entry: HistoryEntry): EventStatistics {
         val samples = entry.samples
         if (samples.isEmpty()) return EventStatistics()

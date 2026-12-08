@@ -11,7 +11,7 @@ import java.util.Locale
 
 class HistoryAdapter(
     private val entries: List<HistoryEntry>,
-    private val onItemClick: (Int) -> Unit // Zwracamy po prostu INDEKS klikniętego elementu
+    private val onItemClick: (Int) -> Unit // Zwracamy indeks kliknietego elementu
 ) : RecyclerView.Adapter<HistoryAdapter.ViewHolder>() {
 
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -31,7 +31,6 @@ class HistoryAdapter(
         val entry = entries[position]
         val tv = holder.tvEntry
 
-        // Formatowanie tekstu i koloru tła z HistoryActivity
         if (entry.type == EntryType.HIT) {
             tv.text = "[${timeFormatter.format(entry.date)}] \uD83D\uDCA5 ZDERZENIE: ${String.format("%.2f", entry.peakValue / 1000f)} G | ${entry.durationMs} ms"
             tv.setBackgroundColor(if (position % 2 == 0) Color.parseColor("#FFEBEB") else Color.WHITE)
@@ -43,7 +42,7 @@ class HistoryAdapter(
         tv.setPadding(30, 30, 30, 30)
         tv.textSize = 16f
 
-        // Kliknięcie odsyła INDEKS (position) do wywołującego activity
+        // klikniecie odsyla indeks - (position) do wywolujacego activity
         holder.itemView.setOnClickListener {
             onItemClick(position)
         }

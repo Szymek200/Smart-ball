@@ -16,13 +16,11 @@ import android.content.SharedPreferences
 
 class SettingsActivity : AppCompatActivity() {
 
-    // Pola tekstowe w ciele klasy – odczytywane i uzupełniane asynchronicznie po odebraniu danych z BLE
     private lateinit var etWakeupThs: EditText
     private lateinit var etHitThs: EditText
     private lateinit var etIdleTime: EditText
     private lateinit var etSleepThs: EditText
 
-    // Pola metryk aplikacji
     private lateinit var etBallMass: EditText
     private lateinit var etAirThreshold: EditText
     private lateinit var etMinSpin: EditText
@@ -51,10 +49,9 @@ class SettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
-        // 1. Wczytanie zapisanych wcześniej preferencji aplikacji
+        // Zapisane preferencje
         MetricsCalculator.loadPreferences(this)
 
-        // 2. NAJPIERW znajdujemy widoki (findViewById) - inaczej aplikacja się zawiesi!
         etWakeupThs = findViewById(R.id.etWakeupThreshold)
         etHitThs = findViewById(R.id.etHitThreshold)
         etIdleTime = findViewById(R.id.etIdleTime)
@@ -64,10 +61,8 @@ class SettingsActivity : AppCompatActivity() {
         etAirThreshold = findViewById(R.id.etAirThreshold)
         etMinSpin = findViewById(R.id.etMinSpin)
 
-        // 3. TWORZYMY ZMIENNĄ sharedPrefs (tylko raz na całą funkcję onCreate)
         val sharedPrefs = PreferenceManager.getDefaultSharedPreferences(this)
 
-        // 4. Ustawiamy zapisane wartości w polach
         etWakeupThs.setText(sharedPrefs.getString("ESP_WAKE_THS", "2.0"))
         etHitThs.setText(sharedPrefs.getString("ESP_HIT_THS", "10.0"))
         etIdleTime.setText(sharedPrefs.getString("ESP_IDLE_TIME", "300"))
@@ -77,7 +72,6 @@ class SettingsActivity : AppCompatActivity() {
         etAirThreshold.setText(MetricsCalculator.airThresholdMg.toString())
         etMinSpin.setText(MetricsCalculator.minSpinThresholdDps.toString())
 
-        // 5. Przyciski - jako zmienne lokalne
         val btnSetWakeup = findViewById<Button>(R.id.btnSetWakeup)
         val btnSetHit = findViewById<Button>(R.id.btnSetHit)
         val btnSetIdle = findViewById<Button>(R.id.btnSetIdle)
@@ -88,7 +82,7 @@ class SettingsActivity : AppCompatActivity() {
         val btnSetMinSpin = findViewById<Button>(R.id.btnSetMinSpin)
         val btnBack = findViewById<Button>(R.id.btnBackFromSettings)
 
-        // 6. Podpięcie nasłuchiwania na dane odczytane przez BLE
+
         settingsListener = { response ->
             runOnUiThread {
                 if (response.startsWith("CFG:")) {
@@ -130,17 +124,16 @@ class SettingsActivity : AppCompatActivity() {
                 .show()
         }
 
-        // Pobierz aktualną konfigurację sprzętową po wejściu w widok
+        // aktualna konfiguracja sprzetowa
         fetchCurrentSettings()
         setupSimSettings()
 
-        // 7. Obsługa parametrów BLE (wysyłanych do urządzenia ORAZ zapisywanych lokalnie z przedrostkiem ESP_)
 
         btnSetWakeup.setOnClickListener {
             val valueStr = etWakeupThs.text.toString().replace(",", ".")
             if (valueStr.toFloatOrNull() != null) {
                 sendCommand("CMD:WAKE_THS:$valueStr")
-                // Zapis lokalny z przedrostkiem dla BleManager
+
                 sharedPrefs.edit().putString("ESP_WAKE_THS", valueStr).apply()
                 Toast.makeText(this, "Zapisano próg wybudzania", Toast.LENGTH_SHORT).show()
             }
@@ -151,7 +144,7 @@ class SettingsActivity : AppCompatActivity() {
             if (valueStr.toFloatOrNull() != null) {
                 MetricsCalculator.updateHitThresholdFromBle(valueStr.toFloat())
                 sendCommand("CMD:HIT_THS:$valueStr")
-                // Zapis lokalny z przedrostkiem dla BleManager
+
                 sharedPrefs.edit().putString("ESP_HIT_THS", valueStr).apply()
                 Toast.makeText(this, "Zapisano próg zderzenia", Toast.LENGTH_SHORT).show()
             }
@@ -161,7 +154,7 @@ class SettingsActivity : AppCompatActivity() {
             val valueStr = etIdleTime.text.toString()
             if (valueStr.toIntOrNull() != null) {
                 sendCommand("CMD:IDLE_TIME:$valueStr")
-                // Zapis lokalny z przedrostkiem dla BleManager
+
                 sharedPrefs.edit().putString("ESP_IDLE_TIME", valueStr).apply()
                 Toast.makeText(this, "Zapisano czas bezczynności", Toast.LENGTH_SHORT).show()
             }
@@ -171,13 +164,13 @@ class SettingsActivity : AppCompatActivity() {
             val valueStr = etSleepThs.text.toString().replace(",", ".")
             if (valueStr.toFloatOrNull() != null) {
                 sendCommand("CMD:SLEEP_THS:$valueStr")
-                // Zapis lokalny z przedrostkiem dla BleManager
+
                 sharedPrefs.edit().putString("ESP_SLEEP_THS", valueStr).apply()
                 Toast.makeText(this, "Zapisano próg uśpienia", Toast.LENGTH_SHORT).show()
             }
         }
 
-        // 8. Obsługa parametrów aplikacji (zapisywanych lokalnie w telefonie)
+
         btnSetBallMass.setOnClickListener {
             val mass = etBallMass.text.toString().replace(",", ".").toFloatOrNull()
             if (mass != null) {
@@ -324,7 +317,6 @@ class SettingsActivity : AppCompatActivity() {
             simLoaded = true
             showSimStatus(config)
             updateSimControls()
-            // Po zapisie odświeżamy tylko status, bez nadpisywania edytowanych pól.
             if (simPollCount > 0) {
                 simPollCount--
                 simHandler.postDelayed(simPoll, 4000L)

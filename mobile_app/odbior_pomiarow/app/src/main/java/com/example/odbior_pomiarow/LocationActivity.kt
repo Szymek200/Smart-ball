@@ -26,7 +26,6 @@ class LocationActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var isBuzzerOn = false
 
-    // Zapamiętujemy poprzedni listener stanu połączenia, aby nie nadpisać logiki z innych ekranów (np. MainActivity)
     private var previousConnectionListener: ((Boolean) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,7 +45,7 @@ class LocationActivity : AppCompatActivity() {
         // Klucz API CARTO
         val cartoApiKey = "cb1_5fvb_1_813690c9312b78b0d14693b9"
 
-        // Konfiguracja źródła mapy CARTO
+
         val cartoTileSource = object : XYTileSource(
             "CARTO-Voyager",
             0,
@@ -73,12 +72,11 @@ class LocationActivity : AppCompatActivity() {
         mapView.controller.setZoom(18.0)
         mapView.controller.setCenter(GeoPoint(52.0, 19.0))
 
-        // 1. Natychmiastowe wyświetlenie ostatniej pozycji po wejściu na ekran (bez czekania na nowy pakiet)
+        // wyswietlenie ostatniej pozycji po wejsciu na ekran
         if (BleManager.isConnected && (BleManager.latestLat != 0.0f || BleManager.latestLon != 0.0f)) {
             updateMapPosition(BleManager.latestLat, BleManager.latestLon, BleManager.latestFix, source = "BLE")
         }
 
-        // 2. Nasłuch na żywo dla LocationActivity
         BleManager.onGpsDataUpdateLocation = { lat, lon, fix ->
             runOnUiThread {
                 if (BleManager.isConnected) {
@@ -87,7 +85,6 @@ class LocationActivity : AppCompatActivity() {
             }
         }
 
-        // 2. Reakcja na zmianę stanu połączenia BLE w czasie rzeczywistym
         previousConnectionListener = BleManager.onConnectionStateChanged
         BleManager.onConnectionStateChanged = { connected ->
             previousConnectionListener?.invoke(connected)
@@ -115,14 +112,13 @@ class LocationActivity : AppCompatActivity() {
             }
         }
 
-        // Inicjalizujemy MQTT (przyda się od razu jeśli brak BLE, lub w razie jego zerwania + do obsługi buzera)
+        // inicjalizacja MQTT
         MqttManager.start()
     }
 
     private fun handleBleStateChange(isBleConnected: Boolean) {
         if (isBleConnected) {
             Toast.makeText(this, "Połączono BLE – przełączono lokalizację na BLE", Toast.LENGTH_SHORT).show()
-            // Opcjonalnie: odsubskrybuj lokalizację z MQTT, żeby nie zużywać pakietów w tle
             MqttManager.refreshLocationSubscription()
         } else {
             Toast.makeText(this, "Rozłączono BLE – przełączono lokalizację na GSM", Toast.LENGTH_SHORT).show()
@@ -212,13 +208,11 @@ class LocationActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        // Przywracamy poprzedni listener i odpinamy referencję do tej Activity
         BleManager.onGpsDataUpdateLocation = null
         BleManager.onConnectionStateChanged = previousConnectionListener
 
         mapView.onDetach()
 
         scope.cancel()
-        // Klient MQTT należy do procesu, nie do ekranu mapy.
     }
 }

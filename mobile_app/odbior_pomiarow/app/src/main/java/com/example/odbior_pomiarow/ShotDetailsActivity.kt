@@ -30,7 +30,6 @@ class ShotDetailsActivity : AppCompatActivity() {
             intent.getParcelableExtra("EXTRA_HIT_ENTRY") as? HistoryEntry
         }
 
-        // Jeśli obiekt nie dotarł, bezpiecznie zamykamy
         if (historyEntry == null) {
             Toast.makeText(this, "Błąd wczytywania szczegółów zdarzenia", Toast.LENGTH_SHORT).show()
             finish()

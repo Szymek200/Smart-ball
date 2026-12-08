@@ -29,10 +29,10 @@ void audio_init(void)
 
     ESP_ERROR_CHECK(gpio_config(&sd_conf));
 
-    //włączenie MAX98357A
+    //włączenie MAX
     gpio_set_level(MAX_SD_PIN, 0);
 
-    // Utworzenie kanału TX I2S
+    // Utworzenie kanalu TX I2S
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(
         I2S_NUM_0,
         I2S_ROLE_MASTER
@@ -68,7 +68,7 @@ void audio_init(void)
         i2s_channel_init_std_mode(tx_handle, &std_cfg)
     );
 
-    // Włączenie kanału
+    // Wlaczenie kanalu
 
     ESP_ERROR_CHECK(
         i2s_channel_enable(tx_handle)
@@ -96,18 +96,13 @@ static void audio_loop_task(void *pvParameters)
         FILE *f = fopen(current_filepath, "rb");
 
         if (f == NULL) {
-            ESP_LOGE(
-                TAG,
-                "Nie można otworzyć pliku: %s",
-                current_filepath
-            );
+            ESP_LOGE( TAG, "Nie można otworzyć pliku: %s", current_filepath);
             break;
         }
 
         while (keep_playing && !feof(f)) {
 
-            size_t bytes_read =
-                fread(buffer, 1, sizeof(buffer), f);
+            size_t bytes_read = fread(buffer, 1, sizeof(buffer), f);
 
             if (bytes_read > 0) {
 
@@ -120,11 +115,7 @@ static void audio_loop_task(void *pvParameters)
                 );
 
                 if (err != ESP_OK) {
-                    ESP_LOGE(
-                        TAG,
-                        "Błąd zapisu do I2S: %s",
-                        esp_err_to_name(err)
-                    );
+                    ESP_LOGE(TAG, "Błąd zapisu do I2S: %s", esp_err_to_name(err));
                     break;
                 }
             }
@@ -141,11 +132,7 @@ static void audio_loop_task(void *pvParameters)
     }
 
 
-    ESP_LOGI(
-        TAG,
-        "Odtwarzanie zatrzymane."
-    );
-
+    ESP_LOGI( TAG, "Odtwarzanie zatrzymane.");
 
     audio_task_handle = NULL;
 
@@ -162,14 +149,13 @@ void play_raw(const char *filepath)
 
 
     if (audio_task_handle != NULL) {
-    stop_raw();
+        stop_raw();
 
-    if (audio_task_handle != NULL) {
-        ESP_LOGW(TAG, "Poprzednie zadanie nadal aktywne");
-        return;
+        if (audio_task_handle != NULL) {
+            ESP_LOGW(TAG, "Poprzednie zadanie nadal aktywne");
+            return;
+        }
     }
-    }
-
 
     strncpy(
         current_filepath,
@@ -196,27 +182,20 @@ void play_raw(const char *filepath)
         keep_playing = false;
         audio_task_handle = NULL;
 
-        ESP_LOGE(
-            TAG,
-            "Nie udało się utworzyć zadania audio"
-        );
+        ESP_LOGE( TAG, "Nie udało się utworzyć zadania audio" );
 
         return;
     }
 
 
-    ESP_LOGI(
-        TAG,
-        "Uruchomiono odtwarzanie I2S: %s",
-        current_filepath
-    );
+    ESP_LOGI( TAG, "Uruchomiono odtwarzanie I2S: %s", current_filepath);
 
     gpio_set_level(MAX_SD_PIN, 1);
 }
 
 void stop_raw(void)
 {
-    // Natychmiast wycisz wzmacniacz MAX98357A
+    //wycisz wzmacniacz
     gpio_set_level(MAX_SD_PIN, 0);
 
     if (!keep_playing && audio_task_handle == NULL) {
@@ -239,7 +218,7 @@ void stop_raw(void)
         return;
     }
 
-    // Reset kanału I2S i bufora DMA
+    // reset kanalu I2S i bufora DMA
     ESP_ERROR_CHECK(i2s_channel_disable(tx_handle));
     ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
 

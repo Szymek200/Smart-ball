@@ -1,15 +1,17 @@
 #include "gsm.h"
+
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "mqtt_client.h"
 #include "audio_player.h"
-#include <string.h>
-#include <stdatomic.h>
-#include <stdio.h>
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+
+#include <string.h>
+#include <stdatomic.h>
+#include <stdio.h>
 
 extern QueueHandle_t gps_queue;
 
@@ -21,19 +23,15 @@ static esp_modem_dce_t *gsm_dce = NULL;
 static SemaphoreHandle_t gsm_mutex;
 static TaskHandle_t gsm_worker;
 static bool gsm_requested;
-// Chronione przez gsm_mutex. Start oczekujący nie może zostać anulowany przez sleep.
 static bool gsm_start_pending;
 static bool gsm_powered;
 static void gsm_cleanup_locked(void);
 
-// Osobna blokada konfiguracji: odczyt BLE nie czeka na rejestrację w sieci.
 static SemaphoreHandle_t sim_config_mutex;
 static atomic_bool sim_restart_requested = false;
 static char pending_pin[GSM_PIN_MAX + 1];
 static char sim_operator[33] = "-";
-static const gsm_config_t default_sim_config = {
-    .apn = "iot", .username = "iot", .password = "", .network = 0, .auth = 1
-};
+static const gsm_config_t default_sim_config = { .apn = "iot", .username = "iot", .password = "", .network = 0, .auth = 1};
 static gsm_config_t sim_config;
 static gsm_config_t running_config; // tylko gsm_worker, ważna przez całą sesję PPP
 
@@ -43,6 +41,7 @@ typedef enum {
     SIM_REGISTERING, SIM_NETWORK_ERROR, SIM_PPP, SIM_PPP_ERROR,
     SIM_PPP_AUTH_ERROR, SIM_MQTT_WAIT, SIM_MQTT_ERROR
 } sim_state_t;
+
 static atomic_int sim_state = SIM_OFF;
 
 const char *gsm_get_sim_status(void)
@@ -53,6 +52,7 @@ const char *gsm_get_sim_status(void)
         "REGISTERING", "NETWORK_ERROR", "PPP", "PPP_ERROR",
         "PPP_AUTH_ERROR", "MQTT_WAIT", "MQTT_ERROR"
     };
+
     if (atomic_load(&sim_restart_requested)) return "PENDING";
     int state = atomic_load(&sim_state);
     if (state < 0 || state >= (int)(sizeof(names) / sizeof(names[0]))) return "UNKNOWN";
@@ -68,8 +68,8 @@ static bool valid_field(const char *s, size_t max, bool apn)
     for (size_t i = 0; i < n; ++i) {
         unsigned char c = (unsigned char)s[i];
         if (apn) {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) return false;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) 
+            return false;
         } else if (c < 32 || c > 126 || c == '"' || c == '\\' || c == '|' || c == ':') {
             return false;
         }
@@ -121,7 +121,7 @@ bool gsm_get_sim_public(gsm_config_t *out, bool *has_password, char *operator_na
     return true;
 }
 
-// Wywoływane tylko po walidacji, z zajętą sim_config_mutex.
+// wywolywane tylko po walidacji, z zajetym sim_config_mutex.
 static bool save_sim_locked(const gsm_config_t *profile, const char *pin)
 {
     nvs_handle_t nvs;
@@ -145,7 +145,6 @@ static bool save_sim_locked(const gsm_config_t *profile, const char *pin)
 }
 
 // Format: apn|user|password|pin|network|auth|replacePassword
-// replacePassword=0 zachowuje hasło w ESP, 1 ustawia także puste hasło.
 bool gsm_save_sim_payload(char *payload)
 {
     if (!payload || !sim_config_mutex || !gsm_worker) return false;
@@ -162,7 +161,9 @@ bool gsm_save_sim_payload(char *payload)
         !valid_pin(f[3]) || strlen(f[4]) != 1 || f[4][0] < '0' || f[4][0] > '4' ||
         strlen(f[5]) != 1 || f[5][0] < '0' || f[5][0] > '3' ||
         (strcmp(f[6], "0") && strcmp(f[6], "1")) || (f[6][0] == '0' && f[2][0])) return false;
+
     if (xSemaphoreTake(sim_config_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+
     gsm_config_t next = {0};
     strcpy(next.apn, f[0]);
     strcpy(next.username, f[1]);
@@ -184,7 +185,7 @@ bool gsm_reset_sim_config(void)
     return ok;
 }
 
-// --- FUNKCJE MQTT ---
+// FUNKCJE MQTT
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t )event_data;
@@ -231,12 +232,12 @@ static bool start_mqtt_client(void) {
     return esp_mqtt_client_start(mqtt_client) == ESP_OK;
 }
 
-// --- FUNKCJE POMOCNICZE AT ---
+// FUNKCJE POMOCNICZE AT
 
 #define UART_PORT_NUM UART_NUM_1
 #define BUF_SIZE 1024
 
-// Logujemy przebieg UART, ale nigdy echo ani argumenty zawierające hasło/PIN.
+// Logujemy przebieg UART, ale bez echo i argumentow zawierajacych pin
 static const char *at_log_name(const char *cmd)
 {
     if (!strncmp(cmd, "AT+CPIN=", 8)) return "AT+CPIN=<ukryto>";
@@ -809,35 +810,3 @@ void lte_sender_task(void *pvParameters)
 }
 
 
-/*
-void lte_sender_task(void *pvParameters) {
-    char json_payload[128];
-
-    float lat, lon;
-    bool fix;
-
-
-    //SYMULACJA GPS
-    
-    float sim_lat = 52.2297f; 
-    float sim_lon = 21.0122f;
-
-    while (1) {
-        if (is_mqtt_connected) {
-            sim_lat += 0.0001f; 
-            sim_lon += 0.0001f;
-
-            snprintf(json_payload, sizeof(json_payload), 
-                     "{\"lat\":%.5f,\"lon\":%.5f,\"fix\":1}", 
-                     sim_lat, sim_lon);
-            
-            esp_mqtt_client_publish(mqtt_client, "esp32/device/location", json_payload, 0, 1, 0);
-            ESP_LOGI("LTE_MQTT", "Wysłano współrzędne przez MQTT: %s", json_payload);
-        } else {
-            ESP_LOGW("LTE_MQTT", "Brak połączenia MQTT. Oczekuję...");
-        }
-        
-        vTaskDelay(pdMS_TO_TICKS(4000));
-    }
-        
-}*/

@@ -10,7 +10,7 @@ static vector3d_t rotate_vector_by_quaternion(vector3d_t v, imu_data imu)
     float qz = imu.quat.z;
     float qw = imu.quat.w;
 
-    // Obliczenie iloczynu wektorowego: q_xyz x v
+    // Obliczenie iloczynu wektorowego q_xyz x v
     float tx = 2.0f * (qy * v.z - qz * v.y);
     float ty = 2.0f * (qz * v.x - qx * v.z);
     float tz = 2.0f * (qx * v.y - qy * v.x);
@@ -25,22 +25,17 @@ static vector3d_t rotate_vector_by_quaternion(vector3d_t v, imu_data imu)
 
 global_data_t convert_to_global_frame(void)
 {
+    //FAKTYCZNE POBIERANIE DANYCH Z CZUJNIKOW
     vector3d_t raw_h3lis = accel_get();
     imu_data raw_imu = imu_get();
 
     global_data_t global = {0};
-
-    
-    //FAKTYCZNE POBIERANIE DANYCH Z CZUJNIKOW
-    
-    //default data to GPS
     float temp_lat = 0.0f;
     float temp_lon = 0.0f;
     bool temp_fix = false;
 
     get_last_gps_data(&temp_lat, &temp_lon, &temp_fix);
 
-    // to global structure
     global.latitude = temp_lat;
     global.longitude = temp_lon;
     global.gps_fix = temp_fix;
@@ -57,7 +52,7 @@ global_data_t convert_to_global_frame(void)
     }
     else
     {
-        // Jeśli system dopiero startuje, przepisujemy dane 1:1, nie niszcząc ich zerowaniem
+        //gdy system dopiero startuje
         global.accel_h3lis = local_h3lis;
         global.accel_imu   = local_imu_xl;
         global.gyro        = local_imu_gy;

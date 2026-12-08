@@ -3,7 +3,7 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 
-// Deklaracje zmiennych zewnętrznych (zdefiniowanych najpewniej w measure.c)
+// Deklaracje zmiennych z measure.c
 extern float config_wake_ths_g;
 extern float config_sleep_ths_g;
 extern int config_idle_time_s;
@@ -15,7 +15,7 @@ void config_manager_init(void) {
     ESP_LOGI(TAG, "Inicjalizacja pamięci NVS...");
     esp_err_t ret = nvs_flash_init();
     
-    // Jeśli pamięć jest pełna lub wersja się nie zgadza, formatujemy ją
+    // jesli pamiec jest pelna lub wersja sie nie zgadza, formatujemy ja
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_LOGW(TAG, "Błąd NVS (%s). Formatowanie partycji...", esp_err_to_name(ret));
         ESP_ERROR_CHECK(nvs_flash_erase());

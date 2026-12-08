@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdatomic.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
@@ -82,7 +83,6 @@ static void led_update(ble_ui_state_t state, bool reset_warning, int64_t phase_m
         return;
     }
 
-    // Potwierdzenie resetu ma najwyższy priorytet.
     if (state == BLE_UI_RESET_OK) {
         led_set(true, true);
         return;
@@ -139,6 +139,7 @@ void button_task(void *pvParameters)
         now_ms = esp_timer_get_time() / 1000;
         bool level = gpio_get_level(BUTTON_PIN) == 1;
         unsigned generation = atomic_load(&wake_generation);
+
         if (atomic_load(&wake_pending) || generation != seen_generation) {
             seen_generation = generation;
             raw = stable = level;
@@ -157,7 +158,6 @@ void button_task(void *pvParameters)
         }
 
       
-        // Klik wybudzajacy nie jest gestem BLE, nawet gdy nadal trwa.
         if (wait_release) {
             if (!raw && now_ms - raw_changed_ms >= DEBOUNCE_MS) {
                 stable = false;
@@ -165,6 +165,7 @@ void button_task(void *pvParameters)
                 wait_release = false;
             }
         } else if (raw != stable && now_ms - raw_changed_ms >= DEBOUNCE_MS) {
+            
             stable = raw;
             if (stable && armed) {
                 tracking = true;

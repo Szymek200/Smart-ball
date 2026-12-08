@@ -20,20 +20,26 @@
 #include "freertos/queue.h"
 #include "driver/uart.h"
 
-#define BUF_SIZE (1024)
 
-// 1: test z awaryjnym wybudzeniem po 15 s; 0: IMU lub przycisk.
+
+// test - wybudzenie po zakonczeniu timera
 #define IMU_WAKE_TEST_TIMER 0
-// 1: czuly prog testowy 0.25 g; 0: prog z config_wake_ths_g.
+// 1 - minimalny prog testowy, 0 - prog ze zmiennej
 #define IMU_WAKE_TEST_THRESHOLD 0
-static bool imu_wake_ready = false;
 
 static const char *TAG = "Sensors_Engine";
+
+static bool imu_wake_ready = false;
+
+static atomic_bool keep_awake = false;
+
+#define BUF_SIZE (1024)
 
 #define GPS_UART_NUM UART_NUM_2 
 
 bool config_enable_sleep = true;
 
+bool is_gps_connected = false;
 
 //stm struct
 static stmdev_ctx_t accel_ctx;
@@ -46,29 +52,26 @@ static sensor_spi_handle_t imu_hardware;
 //latest gps data
 static float current_lat = 0.0f;
 static float current_lon = 0.0f;
-//czy gps polaczyc sie z satelita
-static bool  current_fix = false;
+//czy gps polaczyl sie z satelita
+static bool current_fix = false;
 
 //bufor kolowy - przechowuje ostatnie pomiary
 static global_data_t pre_hit_buffer[PRE_HIT_BUFFER_SIZE];
+
 //indeks pozycji, ktora zaraz zaktualizujemy
 static int pre_hit_index = 0;
 static int pre_hit_count = 0;
-
-//static nmea_parser_handle_t nmea_hdl = NULL;
 
 static TaskHandle_t sensors_task_handle = NULL;
 
 // zmienne konfiguracyjne
 float crash_threshold_g = 2.0f;   // prog zderzenia
 float config_wake_ths_g = 1.5f;   // prog wybudzenia 
-float config_sleep_ths_g = 1.1f; // prog uspiennia
+float config_sleep_ths_g = 1.1f;  // prog uspiennia
 int config_idle_time_s = 60;      // Wymagany czas bezruchu w sekundach
 
-//how often we measure sensors
+//jak czesto mierzymy czujniki
 int config_sensor_loop_ms = 30;
-
-bool is_gps_connected = false;
 
 // Zmienne stanu zasilania i liczników
 static int seconds_in_immobility = 0;
@@ -86,14 +89,13 @@ void get_last_gps_data(float *lat, float *lon, bool *fix) {
     *fix = current_fix;
 }
 
-static atomic_bool keep_awake = false;
+
 
 void set_keep_awake(bool enabled)
 {
     atomic_store(&keep_awake, enabled);
 
-    ESP_LOGI(TAG, "AWAKE: %s",
-             enabled ? "ON" : "OFF");
+    ESP_LOGI(TAG, "AWAKE: %s",  enabled ? "ON" : "OFF");
 }
 
 bool get_keep_awake(void)
@@ -187,7 +189,7 @@ void accel_set()
         ESP_LOGI(TAG, "Akcelerometr H3LIS331DL wykryty poprawnie.");
     }
 
-    // settings of ACCEL
+    // ustawienia accel
     h3lis331dl_data_rate_set(&accel_ctx, H3LIS331DL_ODR_100Hz); 
     h3lis331dl_full_scale_set(&accel_ctx, H3LIS331DL_200g);
 
@@ -208,7 +210,7 @@ void accel_set()
     reg_val = 0x2A; 
     h3lis331dl_write_reg(&accel_ctx, 0x30, &reg_val, 1);
 
-     //Accel wakeup interrupt
+     //accel przerwanie
     gpio_config_t io_conf = {
         .intr_type = GPIO_INTR_DISABLE,            
         .pin_bit_mask = (1ULL << PIN_ACCEL_INT1),  
@@ -219,7 +221,6 @@ void accel_set()
     gpio_config(&io_conf);
 }
 
-// Konfiguracja dla starszego API ST uzywanego w projekcie.
 static bool imu_configure_wakeup(void)
 {
     const float step_g = 0.0625f;
@@ -244,13 +245,13 @@ static bool imu_configure_wakeup(void)
     if (lsm6dsv16x_filt_wkup_act_feed_set(&imu_ctx, LSM6DSV16X_WK_FEED_HIGH_PASS) != 0 ||
         lsm6dsv16x_act_thresholds_set(&imu_ctx, &wu) != 0 ||
         lsm6dsv16x_pin_int1_route_set(&imu_ctx, &pin_int) != 0 ||
-        lsm6dsv16x_interrupt_enable_set(&imu_ctx, irq) != 0) {
+        lsm6dsv16x_interrupt_enable_set(&imu_ctx, irq) != 0) 
+    {
         ESP_LOGE(TAG, "Blad konfiguracji Wake-Up IMU (SPI)");
         return false;
     }
 
-    ESP_LOGI(TAG, "Wake-Up IMU: prog %.4f g, INT1 GPIO%d, latch",
-             wu.threshold * step_g, PIN_IMU_INT1);
+    ESP_LOGI(TAG, "Wake-Up IMU: prog %.4f g, INT1 GPIO%d, latch", wu.threshold * step_g, PIN_IMU_INT1);
     return true;
 }
 
@@ -266,6 +267,7 @@ void imu_set()
         .spics_io_num = PIN_IMU_CS,        
         .queue_size = 7
     };
+
     ret = spi_bus_add_device(SPI2_HOST, &devcfg_imu, &spi_imu_handle);
     ESP_ERROR_CHECK(ret);
 
@@ -283,7 +285,7 @@ void imu_set()
         ESP_LOGI(TAG, "IMU LSM6DSV16X wykryte poprawnie.");
     }
 
-    // imu settings
+    // ustawienia imu
     lsm6dsv16x_xl_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz);
     lsm6dsv16x_gy_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz);
     lsm6dsv16x_xl_full_scale_set(&imu_ctx, LSM6DSV16X_16g);       
@@ -300,20 +302,16 @@ void imu_set()
     };
     ESP_ERROR_CHECK(gpio_config(&io_conf));
 
-    // Konfiguracja Wake-Up jest ponawiana przed snem (aktualny prog BLE/NVS).
     imu_wake_ready = imu_configure_wakeup();
 
 }
 
 void sensors_set(bool GPS_on)
 {
-    ESP_LOGW(TAG, "SMARTBALL MEASURE V2.1");
-    ESP_LOGW(TAG, "BUILD: %s %s", __DATE__, __TIME__);
-
     ESP_LOGI(TAG, "Konfiguracja czujników");
     esp_err_t ret;
     
-    //spi bus
+    //magistrala spi
     spi_bus_config_t buscfg = {
         .miso_io_num = PIN_MISO,
         .mosi_io_num = PIN_MOSI,
@@ -337,13 +335,15 @@ void sensors_set(bool GPS_on)
 
 static bool wake_other_requested(void)
 {
-    return (imu_wake_ready && gpio_get_level(PIN_IMU_INT1)) || get_keep_awake() ||
-           is_phone_connected || !config_enable_sleep;
+    return (imu_wake_ready && gpio_get_level(PIN_IMU_INT1)) || get_keep_awake() || is_phone_connected || !config_enable_sleep;
 }
 
 void sensors_enter_light_sleep(void)
 {
-    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) return;
+    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) {
+        return;
+    }
+
     if (!gsm_suspend()) {
         ESP_LOGI(TAG, "Sleep odroczony: GSM zajety");
         return;
@@ -352,65 +352,119 @@ void sensors_enter_light_sleep(void)
     bool imu_armed = false;
     bool button_armed = false;
     bool timer_armed = false;
+
     esp_err_t err;
     lsm6dsv16x_all_sources_t sources = {0};
 
     button_set_wake_pending(true);
     button_leds_set_sleep(true);
-    if (get_keep_awake() || is_phone_connected || !config_enable_sleep) goto cleanup;
 
-    // Awaria konfiguracji IMU nie blokuje zapasowego wybudzania przyciskiem.
-    imu_wake_ready = imu_configure_wakeup();
-    if (imu_wake_ready && lsm6dsv16x_all_sources_get(&imu_ctx, &sources) != 0) {
-        ESP_LOGE(TAG, "Nie mozna wyczyscic przerwania IMU");
-        imu_wake_ready = false;
-    }
-    if (imu_wake_ready) {
-        err = gpio_wakeup_enable(PIN_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
-        if (err == ESP_OK) imu_armed = true;
-        else ESP_LOGE(TAG, "IMU wake: %s", esp_err_to_name(err));
-    }
-    err = gpio_wakeup_enable(BUTTON_PIN, GPIO_INTR_HIGH_LEVEL);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Button wake: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-    button_armed = true;
-    err = esp_sleep_enable_gpio_wakeup();
-    if (err != ESP_OK) goto cleanup;
+    do {
+        if (get_keep_awake() || is_phone_connected || !config_enable_sleep) {
+            break;
+        }
+
+        // Awaria konfiguracji IMU nie blokuje wybudzania przyciskiem.
+        imu_wake_ready = imu_configure_wakeup();
+
+        if (imu_wake_ready &&
+            lsm6dsv16x_all_sources_get(&imu_ctx, &sources) != 0) {
+            ESP_LOGE(TAG, "Nie mozna wyczyscic przerwania IMU");
+            imu_wake_ready = false;
+        }
+
+        if (imu_wake_ready) {
+            err = gpio_wakeup_enable(
+                PIN_IMU_INT1, GPIO_INTR_HIGH_LEVEL
+            );
+
+            if (err == ESP_OK) {
+                imu_armed = true;
+            } else {
+                ESP_LOGE(TAG, "IMU wake: %s", esp_err_to_name(err));
+            }
+        }
+
+        err = gpio_wakeup_enable( BUTTON_PIN, GPIO_INTR_HIGH_LEVEL );
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Button wake: %s", esp_err_to_name(err));
+            break;
+        }
+
+        button_armed = true;
+
+        err = esp_sleep_enable_gpio_wakeup();
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "GPIO wake: %s", esp_err_to_name(err));
+            break;
+        }
+
 #if IMU_WAKE_TEST_TIMER
-    err = esp_sleep_enable_timer_wakeup(15000000ULL);
-    if (err != ESP_OK) goto cleanup;
-    timer_armed = true;
+        err = esp_sleep_enable_timer_wakeup(15000000ULL);
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Timer wake: %s", esp_err_to_name(err));
+            break;
+        }
+
+        timer_armed = true;
 #endif
 
-    // Nie zasypiaj z aktywnym wejsciem przycisku.
-    if (gpio_get_level(BUTTON_PIN) || wake_other_requested()) goto cleanup;
-
-    ESP_LOGI(TAG, "LIGHT SLEEP: IMU GPIO39 lub przycisk GPIO19");
-    uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
-    err = esp_light_sleep_start();
-    if (err == ESP_OK) {
-        esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-        int imu_level = gpio_get_level(PIN_IMU_INT1);
-        int button_level = gpio_get_level(BUTTON_PIN);
-        ESP_LOGI(TAG, "WYBUDZENIE: cause=%d, IMU=%d, BUTTON=%d",
-                 (int)cause, imu_level, button_level);
-        if (cause == ESP_SLEEP_WAKEUP_GPIO && button_level) {
-            ESP_LOGI(TAG, "WYBUDZENIE: przycisk GPIO19");
+        // Nie zasypiaj z aktywnym wejsciem przycisku.
+        if (gpio_get_level(BUTTON_PIN) || wake_other_requested()) {
+            break;
         }
-    } else {
-        ESP_LOGW(TAG, "Light sleep: %s", esp_err_to_name(err));
+
+        ESP_LOGI(TAG, "LIGHT SLEEP: IMU GPIO39 lub przycisk GPIO19");
+
+        uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
+
+        err = esp_light_sleep_start();
+
+        if (err == ESP_OK) {
+            esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+
+            int imu_level = gpio_get_level(PIN_IMU_INT1);
+            int button_level = gpio_get_level(BUTTON_PIN);
+
+            ESP_LOGI(TAG, "WYBUDZENIE: cause=%d, IMU=%d, BUTTON=%d",
+                     (int)cause, imu_level, button_level);
+
+            if (cause == ESP_SLEEP_WAKEUP_GPIO && button_level) {
+                ESP_LOGI(TAG, "WYBUDZENIE: przycisk GPIO19");
+            }
+        } else {
+            ESP_LOGW(TAG, "Light sleep: %s", esp_err_to_name(err));
+        }
+
+    } while (0);
+
+    // Czyszczenie zasobow niezaleznie od wyniku usypiania.
+    if (imu_armed) {
+        gpio_wakeup_disable(PIN_IMU_INT1);
     }
 
-cleanup:
-    if (imu_armed) gpio_wakeup_disable(PIN_IMU_INT1);
-    if (button_armed) gpio_wakeup_disable(BUTTON_PIN);
-    if (imu_armed || button_armed) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-    if (timer_armed) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-    if (imu_wake_ready) lsm6dsv16x_all_sources_get(&imu_ctx, &sources);
+    if (button_armed) {
+        gpio_wakeup_disable(BUTTON_PIN);
+    }
+
+    if (imu_armed || button_armed) {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    }
+
+    if (timer_armed) {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    }
+
+    if (imu_wake_ready) {
+        lsm6dsv16x_all_sources_get(&imu_ctx, &sources);
+    }
+
     button_leds_set_sleep(false);
     button_set_wake_pending(false);
+
     gsm_resume();
 }
 
@@ -458,18 +512,18 @@ imu_data imu_get(void)
 
         if (all_status.drdy_gy) {
             lsm6dsv16x_angular_rate_raw_get(&imu_ctx, data_raw_gy);
-            //degrees per second
+            //stopnie na sekunde
             received_data.gyro.x = lsm6dsv16x_from_fs4000_to_mdps(data_raw_gy[0]) / 1000.0f;
             received_data.gyro.y = lsm6dsv16x_from_fs4000_to_mdps(data_raw_gy[1]) / 1000.0f;
             received_data.gyro.z = lsm6dsv16x_from_fs4000_to_mdps(data_raw_gy[2]) / 1000.0f;
         }
 
         if (all_status.drdy_gy) {
-            //getting internall quaternion
+            //wewnetrzne kwaterniony
             if (lsm6dsv16x_ln_pg_read(&imu_ctx, 0x6EU, (uint8_t *)data_raw_quat, 6) == 0) {
 
                 
-                //scalling to -1, 1
+                //skalowanie: -1, 1
                 received_data.quat.x = (float)data_raw_quat[0] / 16384.0f;
                 received_data.quat.y = (float)data_raw_quat[1] / 16384.0f;
                 received_data.quat.z = (float)data_raw_quat[2] / 16384.0f;
@@ -477,14 +531,14 @@ imu_data imu_get(void)
                 float sum_sq = (received_data.quat.x * received_data.quat.x) +
                                (received_data.quat.y * received_data.quat.y) +
                                (received_data.quat.z * received_data.quat.z);
-                //calculating w
+                //obliczenie w
                 if (sum_sq < 1.0f) {
                     received_data.quat.w = sqrtf(1.0f - sum_sq);
                 } else {
                     received_data.quat.w = 0.0f;
                     
                     float norm = sqrtf(sum_sq);
-                    //normalize vector
+                    //wektor normalny
                     received_data.quat.x /= norm;
                     received_data.quat.y /= norm;
                     received_data.quat.z /= norm;
@@ -507,15 +561,11 @@ imu_data imu_get(void)
 }
 
 
-static void process_inactivity_and_sleep(
-    const global_data_t *frame,
-    int loops_per_second)
+static void process_inactivity_and_sleep(const global_data_t *frame, int loops_per_second)
 {
     // Blokada usypiania
-    if (get_keep_awake() ||
-        is_phone_connected ||
-        !config_enable_sleep) {
-
+    if (get_keep_awake() ||  is_phone_connected || !config_enable_sleep) 
+    {
         seconds_in_immobility = 0;
         loop_counter_1s = 0;
         return;
@@ -531,7 +581,6 @@ static void process_inactivity_and_sleep(
         imu_z * imu_z
     );
 
-   
 
     loop_counter_1s++;
 
@@ -543,10 +592,7 @@ static void process_inactivity_and_sleep(
 
             seconds_in_immobility++;
 
-            ESP_LOGI(TAG,
-                "Czas w bezruchu: %d / %d s",
-                seconds_in_immobility,
-                config_idle_time_s);
+            ESP_LOGI(TAG, "Czas w bezruchu: %d / %d s", seconds_in_immobility, config_idle_time_s);
 
         } else {
             seconds_in_immobility = 0;
@@ -555,12 +601,9 @@ static void process_inactivity_and_sleep(
 
     if (seconds_in_immobility >= config_idle_time_s) {
 
-        if (config_enable_sleep &&
-            !is_phone_connected &&
-            !get_keep_awake()) {
+        if (config_enable_sleep && !is_phone_connected &&  !get_keep_awake()) {
 
-            ESP_LOGW(TAG,
-                "BRAK RUCHU I BRAK BLE -> LIGHT SLEEP");
+            ESP_LOGW(TAG, "BRAK RUCHU I BRAK BLE -> LIGHT SLEEP");
 
             sensors_enter_light_sleep();
         }
@@ -570,14 +613,11 @@ static void process_inactivity_and_sleep(
     }
 }
 
-
-// Kolejka przechowuje kopie ramki; nie zmieniamy formatu BLE.
 static bool queue_hit_sample(const global_data_t *frame)
 {
     TickType_t wait = pdMS_TO_TICKS(10);
     if (wait == 0) wait = 1;
-    return data_queue != NULL &&
-           xQueueSend(data_queue, frame, wait) == pdTRUE;
+    return data_queue != NULL && xQueueSend(data_queue, frame, wait) == pdTRUE;
 }
 
 static void handle_crash_event(global_data_t *current_frame, float impact_g)
@@ -590,27 +630,27 @@ static void handle_crash_event(global_data_t *current_frame, float impact_g)
     int lost_pre = 0;
     int lost_post = 0;
 
-    // 1. PRE-HIT: od najstarszej probki.
+    // PRE-HIT: od najstarszej probki.
     int read_idx = (pre_hit_count < PRE_HIT_BUFFER_SIZE) ? 0 : pre_hit_index;
     for (int i = 0; i < pre_hit_count; i++) {
+
         global_data_t pre_frame = pre_hit_buffer[read_idx];
         pre_frame.packet_type = PACKET_PRE_HIT;
         if (!queue_hit_sample(&pre_frame)) lost_pre++;
         read_idx = (read_idx + 1) % PRE_HIT_BUFFER_SIZE;
     }
 
-    // 2. Dokladnie jeden znacznik HIT na zdarzenie.
+    // jeden znacznik HIT na zdarzenie.
     current_frame->packet_type = PACKET_HIT;
     bool hit_queued = queue_hit_sample(current_frame);
 
-    // 3. POST-HIT: ostatnia probka jest rownoczesnie HIT_END.
+    // POST-HIT: ostatnia probka jest rownoczesnie HIT_END.
     bool end_queued = false;
     for (int i = 0; i < POST_HIT_SAMPLES; i++) {
         vTaskDelay(pdMS_TO_TICKS(config_sensor_loop_ms));
 
         global_data_t post_frame = convert_to_global_frame();
-        post_frame.packet_type = (i == POST_HIT_SAMPLES - 1)
-            ? PACKET_HIT_END : PACKET_POST_HIT;
+        post_frame.packet_type = (i == POST_HIT_SAMPLES - 1) ? PACKET_HIT_END : PACKET_POST_HIT;
 
         bool queued = queue_hit_sample(&post_frame);
         if (!queued) lost_post++;
@@ -622,8 +662,7 @@ static void handle_crash_event(global_data_t *current_frame, float impact_g)
              POST_HIT_SAMPLES - lost_post, POST_HIT_SAMPLES, (int)end_queued);
 
     if (lost_pre || lost_post || !hit_queued) {
-        ESP_LOGW(TAG, "Utracone ramki HIT: PRE=%d HIT=%d POST+END=%d",
-                 lost_pre, !hit_queued, lost_post);
+        ESP_LOGW(TAG, "Utracone ramki HIT: PRE=%d HIT=%d POST+END=%d", lost_pre, !hit_queued, lost_post);
     }
 
     pre_hit_index = 0;
@@ -648,10 +687,6 @@ static void handle_normal_event(const global_data_t *current_frame)
         }
     }
 
-    /*
-    if (data_queue != NULL) {
-        xQueueSend(data_queue, current_frame, 0);
-    }*/
 }
 
 static void sensors_reading_task(void *pvParameters)
@@ -680,14 +715,14 @@ static void sensors_reading_task(void *pvParameters)
         global_data_t current_frame = convert_to_global_frame();
         current_frame.packet_type = PACKET_NORMAL;
 
-        // 2. Logowanie okresowe (co 3 sekundy)
+        // Logowanie okresowe (co 3 sekundy)
         if (++log_counter_3s >= loops_per_3_seconds) {
             log_counter_3s = 0;
             log_global_data(&current_frame);
         }
 
-        // 3. Detekcja zderzenia
-       // Detekcja zderzenia na podstawie LSM6DSV16X
+      
+       // Detekcja zderzenia na podstawie LSM
         float imu_x = current_frame.accel_imu.x;
         float imu_y = current_frame.accel_imu.y;
         float imu_z = current_frame.accel_imu.z;
@@ -776,8 +811,6 @@ void log_global_data(const global_data_t *data)
 
 ///gps all
 
-// === OBSŁUGA ODCZYTU I PARSOWANIA GPS ===
-
 static void parse_nmea_sentence(const char *line)
 {
     // Weryfikacja obecności sprzętowej na podstawie prefiksów NMEA
@@ -789,6 +822,7 @@ static void parse_nmea_sentence(const char *line)
 
     // Obsługa ramki pozycji RMC
     if (strstr(line, "RMC")) {
+
         char status = 'V';
         float lat_raw = 0.0f, lon_raw = 0.0f;
         char lat_dir = 'N', lon_dir = 'E';
@@ -798,13 +832,13 @@ static void parse_nmea_sentence(const char *line)
                             &status, &lat_raw, &lat_dir, &lon_raw, &lon_dir);
 
         if (parsed >= 5 && status == 'A') {
-            // Konwersja DDMM.MMMM na DD.DDDDDD (Szerokość)
+            // Konwersja DDMM.MMMM na DD.DDDDDD (szerokosc)
             int lat_deg = (int)(lat_raw / 100.0f);
             float lat_min = lat_raw - (lat_deg * 100.0f);
             float lat_decimal = lat_deg + (lat_min / 60.0f);
             if (lat_dir == 'S') lat_decimal = -lat_decimal;
 
-            // Konwersja DDMM.MMMM na DD.DDDDDD (Długość)
+            // Konwersja DDMM.MMMM na DD.DDDDDD (dlugosc)
             int lon_deg = (int)(lon_raw / 100.0f);
             float lon_min = lon_raw - (lon_deg * 100.0f);
             float lon_decimal = lon_deg + (lon_min / 60.0f);
@@ -819,11 +853,9 @@ static void parse_nmea_sentence(const char *line)
     }
 }
 
-/*
-odczyt bit po bicie
 static void gps_read_task(void *pvParameters)
 {
-    uint8_t rx_byte = 0;
+    uint8_t rx_buf[128]; 
     char line_buf[256];
     int line_idx = 0;
     int no_data_counter = 0;
@@ -831,71 +863,12 @@ static void gps_read_task(void *pvParameters)
     ESP_LOGI(TAG, "GPS Parser uruchomiony...");
 
     while (1) {
-        int len = uart_read_bytes(GPS_UART_NUM, &rx_byte, 1, pdMS_TO_TICKS(100));
 
-        if (len > 0) {
-            no_data_counter = 0;
-
-            if (rx_byte != '\r' && rx_byte != '\n') {
-                if (line_idx < sizeof(line_buf) - 1) {
-                    line_buf[line_idx++] = (char)rx_byte;
-                }
-            } else if (line_idx > 0) {
-                line_buf[line_idx] = '\0';
-                parse_nmea_sentence(line_buf);
-                line_idx = 0;
-            }
-        } else {
-            no_data_counter++;
-            if (no_data_counter >= 30) {
-                is_gps_connected = false;
-                current_fix = false;
-                no_data_counter = 30;
-            }
-        }
-    }
-}
-
-
-
-void gps_start(void)
-{
-    uart_config_t uart_config = {
-        .baud_rate = 115200,
-        .data_bits = UART_DATA_8_BITS,
-        .parity    = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    
-    ESP_ERROR_CHECK(uart_driver_install(GPS_UART_NUM, BUF_SIZE * 2, 0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(GPS_UART_NUM, &uart_config));
-    ESP_ERROR_CHECK(uart_set_pin(GPS_UART_NUM, GPS_TX_PIN, GPS_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-
-    xTaskCreate(gps_read_task, "gps_read_task", 4096, NULL, 10, NULL);
-    ESP_LOGI(TAG, "Parser danych GPS został pomyślnie uruchomiony.");
-}
-
-*/
-
-static void gps_read_task(void *pvParameters)
-{
-    uint8_t rx_buf[128]; // Zmiana z pojedynczego bajtu na bufor 128-bajtowy
-    char line_buf[256];
-    int line_idx = 0;
-    int no_data_counter = 0;
-
-    ESP_LOGI(TAG, "GPS Parser uruchomiony...");
-
-    while (1) {
-        // Czytanie do 128 bajtów naraz z bufora sprzętowego UART
         int len = uart_read_bytes(GPS_UART_NUM, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(100));
 
         if (len > 0) {
             no_data_counter = 0;
 
-            // Przetwarzanie całego odebranego bloku danych w pętli
             for (int i = 0; i < len; i++) {
                 uint8_t rx_byte = rx_buf[i];
 
@@ -904,7 +877,7 @@ static void gps_read_task(void *pvParameters)
                         line_buf[line_idx++] = (char)rx_byte;
                     }
                 } else if (line_idx > 0) {
-                    // Znaleziono koniec linii - parsujemy gotowy łańcuch znaków
+                    // Znaleziono koniec linii - parsujemy gotowy lancuch znakow
                     line_buf[line_idx] = '\0';
                     parse_nmea_sentence(line_buf);
                     line_idx = 0;
@@ -936,7 +909,6 @@ void gps_start(void)
     ESP_ERROR_CHECK(uart_param_config(GPS_UART_NUM, &uart_config));
     ESP_ERROR_CHECK(uart_set_pin(GPS_UART_NUM, GPS_TX_PIN, GPS_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
-    // ZMIANA: Zmniejszono priorytet z 10 na 5, dzięki zastosowaniu buforowania blokowego
     xTaskCreate(gps_read_task, "gps_read_task", 4096, NULL, 5, NULL);
     ESP_LOGI(TAG, "Parser danych GPS został pomyślnie uruchomiony.");
 }

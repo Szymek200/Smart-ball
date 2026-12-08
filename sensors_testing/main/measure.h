@@ -21,10 +21,8 @@ extern int config_idle_time_s;
 extern float crash_threshold_g; 
 extern int config_sensor_loop_ms;
 extern bool config_enable_sleep; 
-void set_keep_awake(bool enabled);
-bool get_keep_awake(void);
 
-// Flagi stanu peryferiów
+// Flagi stanu peryferiow
 extern bool is_gps_connected; 
 extern bool is_phone_connected;
 
@@ -35,7 +33,7 @@ extern bool is_phone_connected;
 
 // Akcelerometr H3LIS331DL SDO - 1 
 #define PIN_ACCEL_CS        47
-#define PIN_ACCEL_INT1      42  // Pin wybudzania ESP32 z trybu Light Sleep
+#define PIN_ACCEL_INT1      42 
 
 // IMU LSM6DSV16X
 #define PIN_IMU_CS          40  
@@ -50,7 +48,7 @@ extern bool is_phone_connected;
 #define PRE_HIT_BUFFER_SIZE  100
 #define POST_HIT_SAMPLES     100
 
-// Typy pakietow BLE - zgodne z aplikacja Android.
+// Typy pakietow BLE 
 typedef enum {
     PACKET_NORMAL   = 0,
     PACKET_HIT      = 1,
@@ -67,7 +65,7 @@ typedef struct __attribute__((packed)) {
 } vector3d_t; 
 
 typedef struct {
-    uint8_t packet_type; // wartosc packet_type_t; na BLE zawsze 1 bajt
+    uint8_t packet_type; 
     vector3d_t accel_h3lis;
     vector3d_t accel_imu;
     vector3d_t gyro;
@@ -96,12 +94,15 @@ void imu_set(void);
 void sensors_task_start(void);
 void sensors_enter_light_sleep(void);
 
-// Odczyt danych z sensorów
+void set_keep_awake(bool enabled);
+bool get_keep_awake(void);
+
+// Odczyt danych z sensorow
 vector3d_t accel_get(void);
 imu_data imu_get(void);
 global_data_t convert_to_global_frame(void);
 
-// Obsługa GPS
+// Obsluga GPS
 void gps_start(void);
 bool get_gps_hardware_status(void);
 void get_last_gps_data(float *lat, float *lon, bool *fix);

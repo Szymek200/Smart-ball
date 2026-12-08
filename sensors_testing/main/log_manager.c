@@ -20,10 +20,10 @@ static int log_to_file(const char *fmt, va_list args)
     va_list args_copy;
     va_copy(args_copy, args);
 
-    // Standardowe wyswietlanie logow w terminalu
+    // logi na terminal
     int result = original_vprintf(fmt, args);
 
-    // Dodatkowy zapis do pliku
+    // zapis do pliku
     if (log_file != NULL && log_mutex != NULL) {
 
         xSemaphoreTake(log_mutex, portMAX_DELAY);
@@ -48,15 +48,14 @@ void log_manager_init(void)
         return;
     }
 
-    log_file = fopen("/spiffs/log.txt", "a"); //a - dokle3janie logow
+    log_file = fopen("/spiffs/log.txt", "a"); //a - doklejanie logow
 
     if (log_file == NULL) {
         printf("LOGGER: Blad fopen: %s\n", strerror(errno));
         return;
     }
 
-    int written = fprintf(log_file,
-                          "\n===== START SYSTEMU =====\n");
+    int written = fprintf(log_file,  "\n===== START SYSTEMU =====\n");
 
     if (written < 0) {
         printf("LOGGER: Blad zapisu\n");

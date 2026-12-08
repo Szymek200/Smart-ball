@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:fillViewport="true"
@@ -24,7 +25,7 @@
         <Button
             android:id="@+id/btnClearCache"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="wrap_content" android:minHeight="48dp"
             android:text="WYCZYŚĆ PAMIĘĆ PODRĘCZNĄ (RAM)"
             android:textColor="#FFFFFF"
             android:backgroundTint="#D32F2F"
@@ -45,14 +46,14 @@
             <EditText
                 android:id="@+id/etWakeupThreshold"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="np. 20"
-                android:inputType="number" />
+                android:importantForAutofill="no" android:inputType="number" />
             <Button
                 android:id="@+id/btnSetWakeup"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -71,14 +72,14 @@
             <EditText
                 android:id="@+id/etHitThreshold"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="np. 4.5"
-                android:inputType="numberDecimal" />
+                android:importantForAutofill="no" android:inputType="numberDecimal" />
             <Button
                 android:id="@+id/btnSetHit"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -97,14 +98,14 @@
             <EditText
                 android:id="@+id/etIdleTime"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="Min. 5 sek"
-                android:inputType="number" />
+                android:importantForAutofill="no" android:inputType="number" />
             <Button
                 android:id="@+id/btnSetIdle"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -123,14 +124,14 @@
             <EditText
                 android:id="@+id/etSleepThreshold"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="np. 0.05"
-                android:inputType="numberDecimal" />
+                android:importantForAutofill="no" android:inputType="numberDecimal" />
             <Button
                 android:id="@+id/btnSetSleepThs"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -149,14 +150,14 @@
             <EditText
                 android:id="@+id/etBallMass"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="np. 0.43"
-                android:inputType="numberDecimal" />
+                android:importantForAutofill="no" android:inputType="numberDecimal" />
             <Button
                 android:id="@+id/btnSetBallMass"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -175,14 +176,14 @@
             <EditText
                 android:id="@+id/etAirThreshold"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="np. 300"
-                android:inputType="numberDecimal" />
+                android:importantForAutofill="no" android:inputType="numberDecimal" />
             <Button
                 android:id="@+id/btnSetAirThreshold"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -200,15 +201,16 @@
             android:layout_marginBottom="24dp">
             <EditText
                 android:id="@+id/etMinSpin"
+                tools:ignore="TextFields"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="np. 10.0"
-                android:inputType="numberDecimal" />
+                android:importantForAutofill="no" android:inputType="numberDecimal" />
             <Button
                 android:id="@+id/btnSetMinSpin"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="wrap_content" android:minHeight="48dp"
                 android:text="USTAW" />
         </LinearLayout>
 
@@ -225,46 +227,46 @@
             android:text="APN – punkt dostępu do internetu operatora" android:textStyle="bold" android:textColor="#263238"
             android:layout_marginTop="12dp" android:labelFor="@+id/etSimApn" />
         <EditText android:id="@+id/etSimApn" android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:inputType="textNoSuggestions" android:maxLength="100" android:singleLine="true" />
+            android:layout_height="wrap_content" android:minHeight="48dp"
+            android:importantForAutofill="no" android:inputType="textNoSuggestions" android:maxLength="100" android:singleLine="true" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="Nazwa użytkownika APN (login operatora)" android:textStyle="bold" android:textColor="#263238"
             android:layout_marginTop="12dp" android:labelFor="@+id/etSimUsername" />
         <EditText android:id="@+id/etSimUsername" android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:inputType="textNoSuggestions" android:maxLength="64" android:singleLine="true" />
+            android:layout_height="wrap_content" android:minHeight="48dp"
+            android:importantForAutofill="no" android:inputType="textNoSuggestions" android:maxLength="64" android:singleLine="true" />
         <TextView android:id="@+id/tvSimPasswordState" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:text="Hasło APN: nie odczytano" android:textColor="#455A64" />
         <CheckBox android:id="@+id/cbSimPassword" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:text="Zmień / wyczyść hasło APN" />
+            android:layout_height="wrap_content" android:minHeight="48dp" android:text="Zmień / wyczyść hasło APN" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="Hasło APN (hasło dostępu do internetu operatora)" android:textStyle="bold" android:textColor="#263238"
             android:layout_marginTop="12dp" android:labelFor="@+id/etSimPassword" />
         <EditText android:id="@+id/etSimPassword" android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="wrap_content" android:minHeight="48dp"
             android:inputType="textPassword" android:maxLength="64" android:singleLine="true"
             android:saveEnabled="false" android:importantForAutofill="no" android:enabled="false" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="PIN karty SIM (kod odblokowania karty)" android:textStyle="bold" android:textColor="#263238"
             android:layout_marginTop="12dp" android:labelFor="@+id/etSimPin" />
         <EditText android:id="@+id/etSimPin" android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="wrap_content" android:minHeight="48dp"
             android:inputType="numberPassword" android:maxLength="8" android:singleLine="true"
             android:saveEnabled="false" android:importantForAutofill="no" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="PIN nie jest zapisywany. Przy włączonej blokadzie po odcięciu zasilania modemu trzeba wpisać go ponownie."
             android:textSize="12sp" android:textColor="#455A64" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="Tryb sieci" android:textStyle="bold" android:layout_marginTop="12dp" />
+            android:labelFor="@id/spSimNetwork" android:text="Tryb sieci" android:textStyle="bold" android:layout_marginTop="12dp" />
         <Spinner android:id="@+id/spSimNetwork" android:layout_width="match_parent" android:layout_height="48dp" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="Uwierzytelnianie APN / PPP" android:textStyle="bold" />
+            android:labelFor="@id/spSimAuth" android:text="Uwierzytelnianie APN / PPP" android:textStyle="bold" />
         <Spinner android:id="@+id/spSimAuth" android:layout_width="match_parent" android:layout_height="48dp" />
-        <Button android:id="@+id/btnSaveSim" android:layout_width="match_parent" android:layout_height="wrap_content"
+        <Button android:id="@+id/btnSaveSim" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp"
             android:text="ZAPISZ I ZRESTARTUJ GSM" android:enabled="false" />
-        <Button android:id="@+id/btnResetSim" android:layout_width="match_parent" android:layout_height="wrap_content"
+        <Button android:id="@+id/btnResetSim" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp"
             android:text="PRZYWRÓĆ ORANGE IoT" android:enabled="false" />
-        <Button android:id="@+id/btnReadSim" android:layout_width="match_parent" android:layout_height="wrap_content"
+        <Button android:id="@+id/btnReadSim" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp"
             android:text="ODCZYTAJ USTAWIENIA I STATUS" />
         <TextView android:id="@+id/tvSimStatus" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:text="Oczekiwanie na odczyt…"
@@ -273,7 +275,7 @@
         <Button
             android:id="@+id/btnBackFromSettings"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="wrap_content" android:minHeight="48dp"
             android:text="POWRÓT DO PANELU"
             android:backgroundTint="#607D8B"
             android:textColor="#FFFFFF" />

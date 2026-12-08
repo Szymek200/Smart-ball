@@ -258,12 +258,8 @@ object BleManager {
             val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED).apply {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             }
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                context.applicationContext.registerReceiver(
-                    bondStateReceiver, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                context.applicationContext.registerReceiver(bondStateReceiver, filter)
-            }
+            context.applicationContext.registerReceiver(
+                bondStateReceiver, filter, Context.RECEIVER_EXPORTED)
             receiverRegistered = true
         }
     }
@@ -284,8 +280,10 @@ object BleManager {
                 return
             }
             if (intent?.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
-                @Suppress("DEPRECATION")
-                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                val device = intent.getParcelableExtra(
+                    BluetoothDevice.EXTRA_DEVICE,
+                    BluetoothDevice::class.java
+                )
                 if (device == null || device.address != bluetoothGatt?.device?.address) return
                 val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                 val prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
@@ -366,29 +364,20 @@ object BleManager {
                 OpKind.CCCD -> {
                     val desc = dataCharacteristic?.getDescriptor(CCCD_UUID)
                     if (desc == null) false
-                    else if (android.os.Build.VERSION.SDK_INT >= 33) {
-                        gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
-                    } else {
-                        @Suppress("DEPRECATION")
-                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        @Suppress("DEPRECATION")
-                        gatt.writeDescriptor(desc)
-                    }
+                    else gatt.writeDescriptor(
+                        desc,
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    ) == BluetoothStatusCodes.SUCCESS
                 }
                 OpKind.READ -> configCharacteristic?.let { gatt.readCharacteristic(it) } ?: false
                 OpKind.WRITE -> {
                     val char = configCharacteristic
                     val bytes = op.command.toByteArray(Charsets.UTF_8)
                     if (char == null) false
-                    else if (android.os.Build.VERSION.SDK_INT >= 33) {
-                        gatt.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
-                    } else {
-                        char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                        @Suppress("DEPRECATION")
-                        char.value = bytes
-                        @Suppress("DEPRECATION")
-                        gatt.writeCharacteristic(char)
-                    }
+                    else gatt.writeCharacteristic(
+                        char, bytes,
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ) == BluetoothStatusCodes.SUCCESS
                 }
             }
         } catch (e: Exception) {
@@ -553,12 +542,10 @@ object BleManager {
         val attempt = ++connectionAttempt
         Log.i(TAG, "BLE LINK: connectGatt direct, bond=${device.bondState}")
         try {
-            // Foreground, explicit connection. Do not wait indefinitely in autoConnect.
-            bluetoothGatt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            } else {
-                device.connectGatt(context, false, gattCallback)
-            }
+            bluetoothGatt = device.connectGatt(
+                context, false, gattCallback,
+                BluetoothDevice.TRANSPORT_LE
+            )
             if (bluetoothGatt == null) {
                 connecting = false
                 Log.e(TAG, "BLE LINK: connectGatt returned null")
@@ -662,14 +649,7 @@ object BleManager {
             }
         }
 
-        @Deprecated("Deprecated in Java")
-        override fun onCharacteristicChanged(gatt: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?) {
-            @Suppress("DEPRECATION")
-            if (gatt !== bluetoothGatt || !isConnected) return
-            if (characteristic?.uuid != DATA_CHAR_UUID) return
-            val bytes = characteristic?.value ?: return
-            enqueuePacket(gatt, bytes)
-        }
+
 
         override fun onCharacteristicChanged(
             gatt: BluetoothGatt,
@@ -698,10 +678,7 @@ object BleManager {
             }
         }
 
-        @Suppress("DEPRECATION")
-        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            handleConfigRead(gatt, characteristic, characteristic.value?.copyOf() ?: byteArrayOf(), status)
-        }
+
 
         override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
             handleConfigRead(gatt, characteristic, value.copyOf(), status)

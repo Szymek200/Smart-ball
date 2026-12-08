@@ -1,5 +1,7 @@
 # macOS
+._*
 .DS_Store
+__MACOSX/
 
 # VSCode / Devcontainers
 .vscode/

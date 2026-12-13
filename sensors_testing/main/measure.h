@@ -32,7 +32,7 @@ extern bool is_phone_connected;
 #define PIN_SCLK            4
 
 // Akcelerometr H3LIS331DL SDO - 1 
-#define PIN_ACCEL_CS        47
+#define PIN_ACCEL_CS        0
 #define PIN_ACCEL_INT1      42 
 
 // IMU LSM6DSV16X

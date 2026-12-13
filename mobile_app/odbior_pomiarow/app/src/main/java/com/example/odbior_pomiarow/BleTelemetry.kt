@@ -216,8 +216,21 @@ internal class BleTelemetry(
                 flightBuffer.clear()
                 sampleSessionId = ref.first
             }
-            val sample = SampleData(ax * 1000f, ay * 1000f, az * 1000f,
-                gx, gy, gz, receivedAt, type == 0, ref.second, ref.first)
+            val sample = SampleData(
+                ax = ax * 1000f,
+                ay = ay * 1000f,
+                az = az * 1000f,
+                gx = gx,
+                gy = gy,
+                gz = gz,
+                h3x = h3x,
+                h3y = h3y,
+                h3z = h3z,
+                timestamp = receivedAt,
+                isLive = type == 0,
+                sampleId = ref.second,
+                sessionId = ref.first
+            )
             processEventSample(type, sample)
         } catch (e: Exception) {
             Log.e("SMART_BALL", "BLE BŁĄD (${bytes.size} B): ${e.message}", e)
@@ -282,7 +295,7 @@ internal class BleTelemetry(
         hitTrigger = null
         if (samples.isEmpty()) return
         val peakMg = samples.maxOf {
-            kotlin.math.sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
+            MetricsCalculator.calculateH3MagnitudeG(it) * 1000f
         }
         val durationMs = (samples.size - 1) * HIT_SAMPLE_MS
         val entry = HistoryEntry(EntryType.HIT, Date(trigger.timestamp),

@@ -21,11 +21,9 @@ class LocationActivity : AppCompatActivity() {
     private lateinit var mapView: MapView
     private lateinit var tvCoordinates: TextView
     private lateinit var btnBuzzer: Button
-
     private var espMarker: Marker? = null
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var isBuzzerOn = false
-
     private var previousConnectionListener: ((Boolean) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {

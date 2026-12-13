@@ -25,6 +25,7 @@ data class HistoryEntry(
 data class SampleData(
     val ax: Float, val ay: Float, val az: Float,
     val gx: Float, val gy: Float, val gz: Float,
+    val h3x: Float, val h3y: Float, val h3z: Float,
     val timestamp: Long,
     val isLive: Boolean = true,
     val sampleId: Long? = null,

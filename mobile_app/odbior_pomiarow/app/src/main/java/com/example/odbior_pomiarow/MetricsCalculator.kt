@@ -75,10 +75,20 @@ object MetricsCalculator {
         }
     }
 
+
+
+    fun calculateH3MagnitudeG(sample: SampleData): Float {
+        return sqrt(
+            sample.h3x * sample.h3x +
+                    sample.h3y * sample.h3y +
+                    sample.h3z * sample.h3z
+        )
+    }
+
     fun calculateHangTimeSeconds(flightSamples: List<SampleData>, sampleTimeS: Float = SAMPLE_TIME_S): Float {
         val airSamplesCount = flightSamples.count {
             val aMag = sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
-            aMag < airThresholdMg // Konfigurowalny próg nieważkości
+            aMag < airThresholdMg // Konfigurowalny prog nieważkosci
         }
         return airSamplesCount * sampleTimeS
     }
@@ -100,7 +110,7 @@ object MetricsCalculator {
         if (eventSamples.size < 5) return 0f
 
         val magnitudes = eventSamples.map { s ->
-            sqrt((s.ax * s.ax + s.ay * s.ay + s.az * s.az).toDouble()).toFloat()
+            calculateH3MagnitudeG(s) * 1000f
         }
 
         val maxPeakMg = magnitudes.maxOrNull() ?: 0f
@@ -125,17 +135,18 @@ object MetricsCalculator {
         val postFlightSamples = eventSamples.subList(hitEndIndex + 1, eventSamples.size)
 
         val peakSample = eventSamples[peakIndex]
-        val horizontalMag = sqrt((peakSample.ax * peakSample.ax + peakSample.ay * peakSample.ay).toDouble()).toFloat()
-        val elevationRad = atan2(peakSample.az.toDouble(), horizontalMag.toDouble()).toFloat()
+        val horizontalMag = sqrt(peakSample.h3x * peakSample.h3x + peakSample.h3y * peakSample.h3y)
+
+        val elevationRad = atan2(peakSample.h3z.toDouble(), horizontalMag.toDouble()).toFloat()
 
         var deltaVx = 0f
         var deltaVy = 0f
         var deltaVz = 0f
 
         hitSamples.forEach { s ->
-            val axMS2 = (s.ax / 1000f) * GRAVITY_MS2
-            val ayMS2 = (s.ay / 1000f) * GRAVITY_MS2
-            val azMS2 = ((s.az / 1000f) * GRAVITY_MS2) - GRAVITY_MS2
+            val axMS2 = s.h3x * GRAVITY_MS2
+            val ayMS2 = s.h3y * GRAVITY_MS2
+            val azMS2 = s.h3z * GRAVITY_MS2
 
             deltaVx += axMS2 * SAMPLE_TIME_S
             deltaVy += ayMS2 * SAMPLE_TIME_S
@@ -175,15 +186,18 @@ object MetricsCalculator {
             }
         }
 
-        return (finalSpeedMS * 3.6f).coerceIn(0f, 150f)
+        //return (finalSpeedMS * 3.6f).coerceIn(0f, 150f)
+        return finalSpeedMS * 3.6f
     }
 
     fun calculateContactTimeMs(hitSamples: List<SampleData>): Long {
-        val boundaryMg = (hitThresholdG * 1000f * 0.5f).coerceAtLeast(1500f)
+        val boundaryG = (hitThresholdG * 0.5f)
+            .coerceAtLeast(1.5f)
+
         val activeSamples = hitSamples.count {
-            val aMag = sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()).toFloat()
-            aMag > boundaryMg
+            calculateH3MagnitudeG(it) > boundaryG
         }
+
         return activeSamples * 30L
     }
 
@@ -193,12 +207,35 @@ object MetricsCalculator {
         return (peakValueMg / 1000f) / contactTimeMs
     }
 
-    fun calculateImpactAngle(hitSamples: List<SampleData>): Pair<Float, Float> {
+    fun calculateImpactAngle(
+        hitSamples: List<SampleData>
+    ): Pair<Float, Float> {
+
         if (hitSamples.isEmpty()) return Pair(0f, 0f)
-        val maxSample = hitSamples.maxByOrNull { sqrt((it.ax * it.ax + it.ay * it.ay + it.az * it.az).toDouble()) } ?: hitSamples[0]
-        val azimuthDeg = Math.toDegrees(atan2(maxSample.ay.toDouble(), maxSample.ax.toDouble())).toFloat()
-        val totalHorizontal = sqrt((maxSample.ax * maxSample.ax + maxSample.ay * maxSample.ay).toDouble()).toFloat()
-        val elevationDeg = Math.toDegrees(atan2(maxSample.az.toDouble(), totalHorizontal.toDouble())).toFloat()
+
+        val maxSample = hitSamples.maxByOrNull {
+            calculateH3MagnitudeG(it)
+        } ?: hitSamples[0]
+
+        val azimuthDeg = Math.toDegrees(
+            atan2(
+                maxSample.h3y.toDouble(),
+                maxSample.h3x.toDouble()
+            )
+        ).toFloat()
+
+        val totalHorizontal = sqrt(
+            maxSample.h3x * maxSample.h3x +
+                    maxSample.h3y * maxSample.h3y
+        )
+
+        val elevationDeg = Math.toDegrees(
+            atan2(
+                maxSample.h3z.toDouble(),
+                totalHorizontal.toDouble()
+            )
+        ).toFloat()
+
         return Pair(azimuthDeg, elevationDeg)
     }
 
@@ -219,16 +256,36 @@ object MetricsCalculator {
     }
 
     fun calculateConsistencyScore(history: List<HistoryEntry>): Int {
-        val hitPeaks = history.filter { it.type == EntryType.HIT }.map { it.peakValue }
+        val hitPeaks = history
+            .filter {
+                it.type == EntryType.HIT &&
+                        it.samples.isNotEmpty()
+            }
+            .map { entry ->
+                entry.samples.maxOf {
+                    calculateH3MagnitudeG(it)
+                }
+            }
+            .filter { it.isFinite() && it > 0f }
+
         if (hitPeaks.size < 3) return 0
 
         val avg = hitPeaks.average().toFloat()
-        val variance = hitPeaks.map { (it - avg).pow(2) }.sum() / hitPeaks.size
-        val stdDeviation = sqrt(variance.toDouble()).toFloat()
+        if (avg <= 0f) return 0
 
-        val score = 100 - (stdDeviation / 1000f) * 4
+        val variance = hitPeaks.map {
+            (it - avg).pow(2)
+        }.sum() / hitPeaks.size
+
+        val stdDeviation = sqrt(variance)
+
+        val coefficientOfVariation = stdDeviation / avg
+
+        val score = 100f * (1f - coefficientOfVariation)
+
         return score.coerceIn(0f, 100f).toInt()
     }
+
 
 
     fun calculateEventStatistics(entry: HistoryEntry): EventStatistics {
@@ -237,15 +294,19 @@ object MetricsCalculator {
         fun finite(v: Float): Float? = v.takeIf { it.isFinite() }
         val stats = if (entry.type == EntryType.HIT) {
             val peakSample = samples.maxByOrNull {
-                it.ax * it.ax + it.ay * it.ay + it.az * it.az
+                calculateH3MagnitudeG(it)
             }!!
+            val peakG = calculateH3MagnitudeG(peakSample)
             val velocity = calculateExitVelocityFromPacketKmH(samples)
             val angles = calculateImpactAngle(samples)
             EventStatistics(
-                peakImpactG = finite(entry.peakValue / 1000f),
+                peakImpactG = finite(peakG),
+                smashFactor = finite(
+                    calculateSmashFactor(samples, peakG * 1000f)
+                ),
                 exitVelocityKmH = finite(velocity).takeIf { samples.size >= 5 },
                 contactTimeMs = calculateContactTimeMs(samples),
-                smashFactor = finite(calculateSmashFactor(samples, entry.peakValue)),
+
                 azimuthDeg = finite(angles.first),
                 elevationDeg = finite(angles.second),
                 energyJ = finite(0.5f * ballMassKg * (velocity / 3.6f).pow(2))

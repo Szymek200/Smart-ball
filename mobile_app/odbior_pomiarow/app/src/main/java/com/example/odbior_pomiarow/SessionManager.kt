@@ -320,16 +320,31 @@ object SessionManager {
                 val idCol = col("SampleID")
                 val timeCol = col("Timestamp")
                 val typeCol = col("PacketType")
-                val axes = listOf("IMU_AX", "IMU_AY", "IMU_AZ", "IMU_GX", "IMU_GY", "IMU_GZ").map { col(it) }
+                val axes = listOf(
+                    "IMU_AX", "IMU_AY", "IMU_AZ",
+                    "IMU_GX", "IMU_GY", "IMU_GZ",
+                    "H3_AX", "H3_AY", "H3_AZ"
+                ).map { col(it) }
                 reader.lineSequence().forEach { line ->
                     val cells = line.split(",")
                     val id = cells.getOrNull(idCol)?.toLongOrNull() ?: return@forEach
                     if (id in needed) {
                         val v = axes.map { cells[it].toFloat() }
                         check(!rows.containsKey(id)) { "Powtórzony SampleID: $id" }
-                        rows[id] = SampleData(v[0]*1000f, v[1]*1000f, v[2]*1000f,
-                            v[3], v[4], v[5], cells[timeCol].toLong(),
-                            cells[typeCol].toInt() == 0, id)
+                        rows[id] = SampleData(
+                            ax = v[0] * 1000f,
+                            ay = v[1] * 1000f,
+                            az = v[2] * 1000f,
+                            gx = v[3],
+                            gy = v[4],
+                            gz = v[5],
+                            h3x = v[6],
+                            h3y = v[7],
+                            h3z = v[8],
+                            timestamp = cells[timeCol].toLong(),
+                            isLive = cells[typeCol].toInt() == 0,
+                            sampleId = id
+                        )
                     }
                 }
             }

@@ -10,7 +10,7 @@ object HistoryCacheManager {
     @Volatile var nonSessionClearVersion = 0L
         private set
 
-    // publiczna lista (tylko do odczytu) dla widoków
+    // publiczna lista (tylko do odczytu) dla widokow
     val history: List<HistoryEntry>
         get() = synchronized(this) { _history.toList() }
 

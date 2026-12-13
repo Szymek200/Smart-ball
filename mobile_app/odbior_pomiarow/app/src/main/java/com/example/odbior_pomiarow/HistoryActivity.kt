@@ -25,7 +25,7 @@ class HistoryActivity : AppCompatActivity() {
         recyclerView = findViewById(R.id.recyclerViewHistory)
         recyclerView.layoutManager = LinearLayoutManager(this)
 
-        // Odczytujemy paczkę (nazwa sesji), jedli ekran wywołano z menedzera
+        // Odczytujemy paczkę (nazwa sesji), jesli ekran wywolano z menedzera
         val sessionFolderName = intent.getStringExtra("SESSION_FOLDER_NAME")
 
         val clearButton = findViewById<Button>(R.id.btnClearNonSessionHits)
@@ -75,6 +75,7 @@ class HistoryActivity : AppCompatActivity() {
         recyclerView.adapter = adapter
     }
 
+    //dane z treningu
     private fun loadHistoryFromMetadata(folderName: String) {
         CoroutineScope(Dispatchers.IO).launch {
             val baseDir = SessionManager.getSessionsBaseDir(this@HistoryActivity)

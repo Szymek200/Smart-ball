@@ -242,6 +242,43 @@ class MainActivity : AppCompatActivity() {
         isSyncingCharts = false
     }
 
+
+    private class ChartFilter( private val deadband: Float,private val bypass: Float) {
+        private var previous: Float? = null
+
+        fun update(value: Float): Float {
+            val old = previous
+
+            if (!value.isFinite()) {
+                return old ?: 0f
+            }
+
+            val next = if (old == null) {
+                value
+            } else {
+                val delta = value - old
+
+                when {
+                    kotlin.math.abs(delta) >= bypass -> value
+                    kotlin.math.abs(delta) <= deadband -> old
+                    else -> old + 0.35f * delta
+                }
+            }
+            previous = next
+            return next
+        }
+        fun reset() {
+            previous = null
+        }
+    }
+
+    private val imuChartFilter = ChartFilter(30f, 500f)
+    private val h3ChartFilter = ChartFilter(0.3f, 2f)
+
+    private val gyroXChartFilter = ChartFilter(2f, 50f)
+    private val gyroYChartFilter = ChartFilter(2f, 50f)
+    private val gyroZChartFilter = ChartFilter(2f, 50f)
+
     private fun addSampleToChart(h3x: Float, h3y: Float, h3z: Float, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float) {
         runOnUiThread {
             val accelData = accelChart.data ?: return@runOnUiThread
@@ -256,12 +293,19 @@ class MainActivity : AppCompatActivity() {
             val imuMagMg = sqrt((ax * ax + ay * ay + az * az).toDouble()).toFloat()
             val h3MagG = sqrt((h3x * h3x + h3y * h3y + h3z * h3z).toDouble()).toFloat()
 
-            accelData.addEntry(Entry(chartSampleCount, imuMagMg), 0)
-            accelData.addEntry(Entry(chartSampleCount, h3MagG), 1)
+            val filteredImu = imuChartFilter.update(imuMagMg)
+            val filteredH3 = h3ChartFilter.update(h3MagG)
 
-            gyroData.addEntry(Entry(chartSampleCount, gx), 0)
-            gyroData.addEntry(Entry(chartSampleCount, gy), 1)
-            gyroData.addEntry(Entry(chartSampleCount, gz), 2)
+            val filteredGx = gyroXChartFilter.update(gx)
+            val filteredGy = gyroYChartFilter.update(gy)
+            val filteredGz = gyroZChartFilter.update(gz)
+
+            accelData.addEntry(Entry(chartSampleCount, filteredImu), 0)
+            accelData.addEntry(Entry(chartSampleCount, filteredH3), 1)
+
+            gyroData.addEntry(Entry(chartSampleCount, filteredGx), 0)
+            gyroData.addEntry(Entry(chartSampleCount, filteredGy), 1)
+            gyroData.addEntry(Entry(chartSampleCount, filteredGz), 2)
 
             chartSampleCount++
 
@@ -292,6 +336,14 @@ class MainActivity : AppCompatActivity() {
         if (version == appliedClearVersion) return
         appliedClearVersion = version
         chartSampleCount = 0f
+
+        imuChartFilter.reset()
+        h3ChartFilter.reset()
+
+        gyroXChartFilter.reset()
+        gyroYChartFilter.reset()
+        gyroZChartFilter.reset()
+
         listOf(accelChart, gyroChart).forEach { chart ->
             chart.data?.let { data ->
                 data.dataSets.forEach { it.clear() }

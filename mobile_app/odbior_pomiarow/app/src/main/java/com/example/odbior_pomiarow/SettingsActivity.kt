@@ -69,7 +69,7 @@ class SettingsActivity : AppCompatActivity() {
         etSleepThs.setText(sharedPrefs.getString("ESP_SLEEP_THS", "1.5"))
 
         etBallMass.setText(MetricsCalculator.ballMassKg.toString())
-        etAirThreshold.setText(MetricsCalculator.airThresholdMg.toString())
+        etAirThreshold.setText((MetricsCalculator.airThresholdMg/1000f).toString())
         etMinSpin.setText(MetricsCalculator.minSpinThresholdDps.toString())
 
         val btnSetWakeup = findViewById<Button>(R.id.btnSetWakeup)

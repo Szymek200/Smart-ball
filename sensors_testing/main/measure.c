@@ -27,6 +27,8 @@
 // 1 - minimalny prog testowy, 0 - prog ze zmiennej
 #define IMU_WAKE_TEST_THRESHOLD 0
 
+#define CRASH_DEBOUNCE_MS 2  // Wymagany czas trwania przeciazenia w ms
+
 static const char *TAG = "Sensors_Engine";
 
 static bool imu_wake_ready = false;
@@ -63,6 +65,19 @@ static int pre_hit_index = 0;
 static int pre_hit_count = 0;
 
 static TaskHandle_t sensors_task_handle = NULL;
+static bool h3lis_valid = false, h3lis_fresh = false;
+static bool imu_valid = false, imu_fresh = false;
+static bool imu_sflp_ready = false;
+static bool h3lis_configured = false, imu_configured = false;
+static bool imu_reset_cache = false;
+static unsigned h3lis_sample_count = 0, h3lis_overrun_count = 0;
+
+// Orientacyjne wartosci awaryjne z telemetry_data(1).csv PO odwroceniu X.
+// Przy kazdym starcie zastepuje je kalibracja w bezruchu, jesli sie powiedzie.
+static vector3d_t h3lis_bias = {0.444f, -0.368f, 2.059f};
+static void accel_calibrate(void);
+
+
 
 // zmienne konfiguracyjne
 float crash_threshold_g = 2.0f;   // prog zderzenia
@@ -71,7 +86,7 @@ float config_sleep_ths_g = 1.1f;  // prog uspiennia
 int config_idle_time_s = 60;      // Wymagany czas bezruchu w sekundach
 
 //jak czesto mierzymy czujniki
-int config_sensor_loop_ms = 5;
+int config_sensor_loop_ms = 1;
 
 // Zmienne stanu zasilania i liczników
 static int seconds_in_immobility = 0;
@@ -103,6 +118,10 @@ bool get_keep_awake(void)
     return atomic_load(&keep_awake);
 }
 
+
+
+
+
 static int32_t sensor_write(void *handle, uint8_t header, const uint8_t *bufp, uint16_t len)
 {
     sensor_spi_handle_t *sensor = (sensor_spi_handle_t *)handle;
@@ -111,6 +130,7 @@ static int32_t sensor_write(void *handle, uint8_t header, const uint8_t *bufp, u
         header |= 0x40; 
     }
 
+    if (len > 16) return -1;
     uint8_t tx_data[1 + 16]; 
     tx_data[0] = header;
 
@@ -141,6 +161,7 @@ static int32_t sensor_read(void *handle, uint8_t reg, uint8_t *bufp, uint16_t le
         header |= 0x40; //auto increment address while reading
     }
     //header + 16 bytes
+    if (len > 16) return -1;
     uint8_t tx_data[16+1] = {0};
     uint8_t rx_data[16+1] = {0};
     tx_data[0] = header;
@@ -189,9 +210,26 @@ void accel_set()
         ESP_LOGI(TAG, "Akcelerometr H3LIS331DL wykryty poprawnie.");
     }
 
-    // ustawienia accel
-    h3lis331dl_data_rate_set(&accel_ctx, H3LIS331DL_ODR_1kHz); 
-    h3lis331dl_full_scale_set(&accel_ctx, H3LIS331DL_200g);
+    // Zaladuj fabryczne trymowanie przed konfiguracja.
+    h3lis331dl_boot_set(&accel_ctx, PROPERTY_ENABLE);
+    vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
+
+    // Wymagany zakres +/-200 g i ODR 1 kHz.
+    h3lis_configured =
+        h3lis331dl_data_rate_set(&accel_ctx, H3LIS331DL_ODR_1kHz) == 0 &&
+        h3lis331dl_full_scale_set(&accel_ctx, H3LIS331DL_200g) == 0 &&
+        h3lis331dl_block_data_update_set(&accel_ctx, PROPERTY_ENABLE) == 0;
+    h3lis331dl_dr_t configured_odr;
+    h3lis331dl_fs_t configured_fs;
+    if (h3lis_configured) {
+        h3lis_configured =
+            h3lis331dl_data_rate_get(&accel_ctx, &configured_odr) == 0 &&
+            h3lis331dl_full_scale_get(&accel_ctx, &configured_fs) == 0 &&
+            configured_odr == H3LIS331DL_ODR_1kHz &&
+            configured_fs == H3LIS331DL_200g;
+    }
+    if (!h3lis_configured)
+        ESP_LOGE(TAG, "H3LIS 1 kHz / 200 g configuration failed");
 
     uint8_t reg_val = 0;
 
@@ -199,29 +237,7 @@ void accel_set()
     reg_val |= 0x82; 
     h3lis331dl_write_reg(&accel_ctx, 0x22, &reg_val, 1);
 
-    uint8_t ths_val = (uint8_t)(config_wake_ths_g / 1.57f); 
-    if (ths_val == 0) ths_val = 1; 
-    if (ths_val > 127) ths_val = 127; 
-    h3lis331dl_write_reg(&accel_ctx, 0x32, &ths_val, 1);
-
-    reg_val = 0x00; 
-    h3lis331dl_write_reg(&accel_ctx, 0x33, &reg_val, 1);
-
-    reg_val = 0x2A; 
-    h3lis331dl_write_reg(&accel_ctx, 0x30, &reg_val, 1);
-
-    h3lis331dl_block_data_update_set(&accel_ctx, PROPERTY_ENABLE);
-
-     //accel przerwanie
-    gpio_config_t io_conf = {
-        .intr_type = GPIO_INTR_DISABLE,            
-        .pin_bit_mask = (1ULL << PIN_ACCEL_INT1),  
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE       
-    };
-    gpio_config(&io_conf);
-}
+  }
 
 static bool imu_configure_wakeup(void)
 {
@@ -288,12 +304,35 @@ void imu_set()
     }
 
     // ustawienia imu
-    lsm6dsv16x_xl_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz);
-    lsm6dsv16x_gy_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz);
-    lsm6dsv16x_xl_full_scale_set(&imu_ctx, LSM6DSV16X_16g);       
-    lsm6dsv16x_gy_full_scale_set(&imu_ctx, LSM6DSV16X_4000dps);
-    lsm6dsv16x_sflp_data_rate_set(&imu_ctx, LSM6DSV16X_SFLP_120Hz);
-    lsm6dsv16x_sflp_game_rotation_set(&imu_ctx, PROPERTY_ENABLE);
+    imu_configured =
+        lsm6dsv16x_xl_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz) == 0 &&
+        lsm6dsv16x_gy_data_rate_set(&imu_ctx, LSM6DSV16X_ODR_AT_960Hz) == 0 &&
+        lsm6dsv16x_xl_full_scale_set(&imu_ctx, LSM6DSV16X_16g) == 0 &&
+        lsm6dsv16x_gy_full_scale_set(&imu_ctx, LSM6DSV16X_4000dps) == 0 &&
+        lsm6dsv16x_block_data_update_set(&imu_ctx, PROPERTY_ENABLE) == 0;
+
+    // W funkcji imu_set() po ustawieniu ODR i FS:
+    lsm6dsv16x_filt_settling_mask_t mask = {0};
+    mask.drdy = PROPERTY_ENABLE;
+    lsm6dsv16x_filt_settling_mask_set(&imu_ctx, mask);
+
+    // Wlaczenie LPF2 dla akcelerometru z odcieciem ODR/20 (~48 Hz)
+    lsm6dsv16x_filt_xl_lp2_set(&imu_ctx, PROPERTY_ENABLE);
+    lsm6dsv16x_filt_xl_lp2_bandwidth_set(&imu_ctx, LSM6DSV16X_XL_MEDIUM); // lub LSM6DSV16X_XL_MEDIUM
+
+
+    if (!imu_configured)
+        ESP_LOGE(TAG, "IMU 960 Hz / 16 g configuration failed");
+    lsm6dsv16x_fifo_sflp_raw_t sflp = {0};
+    sflp.game_rotation = 1;
+    imu_sflp_ready =
+        imu_configured &&
+        lsm6dsv16x_fifo_sflp_batch_set(&imu_ctx, sflp) == 0 &&
+        lsm6dsv16x_fifo_mode_set(&imu_ctx, LSM6DSV16X_STREAM_MODE) == 0 &&
+        lsm6dsv16x_sflp_data_rate_set(&imu_ctx, LSM6DSV16X_SFLP_120Hz) == 0 &&
+        lsm6dsv16x_sflp_game_rotation_set(&imu_ctx, PROPERTY_ENABLE) == 0;
+    if (!imu_sflp_ready)
+        ESP_LOGE(TAG, "SFLP FIFO configuration failed");
     
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << PIN_IMU_INT1),
@@ -328,6 +367,8 @@ void sensors_set(bool GPS_on)
 
     accel_set();
     imu_set();
+    accel_calibrate();
+
 
     if(GPS_on) {
         gps_start();
@@ -354,6 +395,7 @@ void sensors_enter_light_sleep(void)
     bool imu_armed = false;
     bool button_armed = false;
     bool timer_armed = false;
+    bool slept = false;
 
     esp_err_t err;
     lsm6dsv16x_all_sources_t sources = {0};
@@ -426,6 +468,7 @@ void sensors_enter_light_sleep(void)
         err = esp_light_sleep_start();
 
         if (err == ESP_OK) {
+            slept = true;
             esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
 
             int imu_level = gpio_get_level(PIN_IMU_INT1);
@@ -464,6 +507,14 @@ void sensors_enter_light_sleep(void)
         lsm6dsv16x_all_sources_get(&imu_ctx, &sources);
     }
 
+    // Nie stosuj orientacji zapisanej w FIFO podczas uspienia.
+    if (slept && imu_sflp_ready) {
+        if (lsm6dsv16x_fifo_mode_set(&imu_ctx, LSM6DSV16X_BYPASS_MODE) != 0 ||
+            lsm6dsv16x_fifo_mode_set(&imu_ctx, LSM6DSV16X_STREAM_MODE) != 0)
+            imu_sflp_ready = false;
+        imu_reset_cache = true;
+    }
+
     button_leds_set_sleep(false);
     button_set_wake_pending(false);
 
@@ -471,128 +522,258 @@ void sensors_enter_light_sleep(void)
 }
 
 
+// Surowe dane H3LIS pozostaja w g; brak komunikacji -> (0,0,0).
+// Brak nowej probki nie jest awaria. Krotko przechowujemy ostatnia.
 vector3d_t accel_get(void)
 {
-    int16_t data_raw[3];
-    h3lis331dl_status_reg_t reg;
-    h3lis331dl_status_reg_get(&accel_ctx, &reg);
+    static vector3d_t last_data = {0};
+    static int64_t last_sample_us = 0;
+    int16_t raw[3] = {0};
+    h3lis331dl_status_reg_t status = {0};
 
-    vector3d_t received_data = {0};
+    const int64_t now = esp_timer_get_time();
 
-    //if new data available
-    if(reg.zyxda) {
-        
-        h3lis331dl_acceleration_raw_get(&accel_ctx, data_raw);
+    h3lis_fresh = false;
 
-        // H3LIS331DL zwraca dane 12-bitowe wyrównane do lewej (w 16-bitowym słowie)
-        data_raw[0] >>= 4;
-        data_raw[1] >>= 4;
-        data_raw[2] >>= 4;
-
-        // converting from mg to g
-        received_data.x = h3lis331dl_from_fs200_to_mg(data_raw[0]) / 1000.0f;
-        received_data.y = h3lis331dl_from_fs200_to_mg(data_raw[1]) / 1000.0f;
-        received_data.z = h3lis331dl_from_fs200_to_mg(data_raw[2]) / 1000.0f;
+    if (!h3lis_configured ||
+        h3lis331dl_status_reg_get(&accel_ctx, &status) != 0)
+    {
+        goto communication_error;
     }
 
-    static int debug_counter = 0;
-
-    if (++debug_counter >= 200) {
-
-        debug_counter = 0;
-
-        ESP_LOGI(TAG,
-            "H3LIS RAW: X=%d Y=%d Z=%d",
-            data_raw[0],
-            data_raw[1],
-            data_raw[2]);
-
-        ESP_LOGI(TAG,
-            "H3LIS [g]: X=%.3f Y=%.3f Z=%.3f",
-            received_data.x,
-            received_data.y,
-            received_data.z);
-
-        ESP_LOGI(TAG,
-            "H3LIS TOTAL: %.3f g",
-            sqrtf(
-                received_data.x * received_data.x +
-                received_data.y * received_data.y +
-                received_data.z * received_data.z
-            ));
+    if (!status.zyxda) {
+        if (!h3lis_valid || now - last_sample_us > 20000)
+            goto communication_error;
+        return last_data;
     }
 
-    return received_data;
+    if (h3lis331dl_acceleration_raw_get(&accel_ctx, raw) != 0)
+        goto communication_error;
+
+    last_data.x = h3lis331dl_from_fs200_to_mg(raw[0]) / 1000.0f;
+    last_data.y = h3lis331dl_from_fs200_to_mg(raw[1]) / 1000.0f;
+    last_data.z = h3lis331dl_from_fs200_to_mg(raw[2]) / 1000.0f;
+    last_sample_us = now;
+    h3lis_valid = true;
+    h3lis_fresh = true;
+    ++h3lis_sample_count;
+    if (status.zyxor)
+        ++h3lis_overrun_count;
+    return last_data;
+
+communication_error:
+    h3lis_valid = false;
+    last_data = (vector3d_t){0};
+    last_sample_us = 0;
+    return last_data;
+}
+
+// Korekta fizycznego ulozenia osi, przed kalibracja i obrotem.
+// Zakladamy, ze jedynie os X H3LIS ma przeciwny znak do IMU.
+vector3d_t h3lis_align_axes(vector3d_t data)
+{
+    data.x = -data.x;
+    return data;
+}
+
+vector3d_t accel_get_calibrated(void)
+{
+    vector3d_t data = accel_get();
+    if (!h3lis_valid)
+        return (vector3d_t){0};
+
+    data = h3lis_align_axes(data);
+    data.x -= h3lis_bias.x;
+    data.y -= h3lis_bias.y;
+    data.z -= h3lis_bias.z;
+    return data;
+}
+
+bool h3lis_sample_is_valid(void)
+{
+    return h3lis_valid;
+}
+
+bool imu_accel_is_valid(void)
+{
+    return imu_valid;
+}
+
+// IEEE 754 binary16 -> float, format skladowych SFLP w FIFO.
+static float decode_fp16(uint16_t word)
+{
+    const unsigned exponent = (word >> 10) & 31u;
+    const unsigned fraction = word & 1023u;
+    if (exponent == 31u)
+        return NAN;
+    float value = exponent == 0u
+        ? ldexpf((float)fraction, -24)
+        : ldexpf((float)(1024u + fraction), (int)exponent - 25);
+    return (word & 0x8000u) ? -value : value;
+}
+
+static bool decode_quaternion(const uint8_t bytes[6], imu_data *data)
+{
+    float x = decode_fp16((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+    float y = decode_fp16((uint16_t)bytes[2] | ((uint16_t)bytes[3] << 8));
+    float z = decode_fp16((uint16_t)bytes[4] | ((uint16_t)bytes[5] << 8));
+    float sum = x*x + y*y + z*z;
+    // Niewielki blad zaokraglenia FP16 jest dopuszczalny.
+    if (!isfinite(sum) || sum > 1.02f)
+        return false;
+    if (sum > 1.0f) {
+        const float k = 1.0f / sqrtf(sum);
+        x *= k;
+        y *= k;
+        z *= k;
+        sum = 1.0f;
+    }
+    data->quat.x = x;
+    data->quat.y = y;
+    data->quat.z = z;
+    data->quat.w = sqrtf(fmaxf(0.0f, 1.0f - sum));
+    return true;
 }
 
 imu_data imu_get(void)
 {
-    int16_t data_raw_xl[3] = {0};
-    int16_t data_raw_gy[3] = {0};
-    int16_t data_raw_quat[3] = {0}; 
+    static imu_data last_data = {0};
+    static int64_t last_xl_us = 0, last_gy_us = 0;
+    static int64_t last_fifo_poll_us = 0, last_quat_us = 0;
+    lsm6dsv16x_all_sources_t status = {0};
+    int16_t raw_xl[3] = {0}, raw_gy[3] = {0};
+    const int64_t now = esp_timer_get_time();
+
+    imu_fresh = false;
+
+    if (imu_reset_cache) {
+        imu_reset_cache = false;
+        last_data = (imu_data){0};
+
+        last_xl_us = last_gy_us =
+            last_quat_us = last_fifo_poll_us = 0;
+
+        imu_valid = false;
+    }
     
-    imu_data received_data = {0};
-    lsm6dsv16x_all_sources_t all_status;
-
-    if (lsm6dsv16x_all_sources_get(&imu_ctx, &all_status) == 0) 
+    if (!imu_configured ||
+        lsm6dsv16x_all_sources_get(&imu_ctx, &status) != 0)
     {
-        if (all_status.drdy_xl) {
-            lsm6dsv16x_acceleration_raw_get(&imu_ctx, data_raw_xl);
+        goto communication_error;
+    }
 
-            //mg
-            received_data.accel.x = lsm6dsv16x_from_fs16_to_mg(data_raw_xl[0]) / 1000.0f;
-            received_data.accel.y = lsm6dsv16x_from_fs16_to_mg(data_raw_xl[1]) / 1000.0f;
-            received_data.accel.z = lsm6dsv16x_from_fs16_to_mg(data_raw_xl[2]) / 1000.0f;
-        }
+    if (status.drdy_xl) {
+        if (lsm6dsv16x_acceleration_raw_get(&imu_ctx, raw_xl) != 0)
+            goto communication_error;
+        last_data.accel.x = lsm6dsv16x_from_fs16_to_mg(raw_xl[0]) / 1000.0f;
+        last_data.accel.y = lsm6dsv16x_from_fs16_to_mg(raw_xl[1]) / 1000.0f;
+        last_data.accel.z = lsm6dsv16x_from_fs16_to_mg(raw_xl[2]) / 1000.0f;
+        last_xl_us = now;
+        imu_fresh = true;
+    }
+    if (status.drdy_gy) {
+        if (lsm6dsv16x_angular_rate_raw_get(&imu_ctx, raw_gy) != 0)
+            goto communication_error;
+        last_data.gyro.x = lsm6dsv16x_from_fs4000_to_mdps(raw_gy[0]) / 1000.0f;
+        last_data.gyro.y = lsm6dsv16x_from_fs4000_to_mdps(raw_gy[1]) / 1000.0f;
+        last_data.gyro.z = lsm6dsv16x_from_fs4000_to_mdps(raw_gy[2]) / 1000.0f;
+        last_gy_us = now;
+    }
 
-        if (all_status.drdy_gy) {
-            lsm6dsv16x_angular_rate_raw_get(&imu_ctx, data_raw_gy);
-            //stopnie na sekunde
-            received_data.gyro.x = lsm6dsv16x_from_fs4000_to_mdps(data_raw_gy[0]) / 1000.0f;
-            received_data.gyro.y = lsm6dsv16x_from_fs4000_to_mdps(data_raw_gy[1]) / 1000.0f;
-            received_data.gyro.z = lsm6dsv16x_from_fs4000_to_mdps(data_raw_gy[2]) / 1000.0f;
-        }
-
-        if (all_status.drdy_gy) {
-            //wewnetrzne kwaterniony
-            if (lsm6dsv16x_ln_pg_read(&imu_ctx, 0x6EU, (uint8_t *)data_raw_quat, 6) == 0) {
-
-                
-                //skalowanie: -1, 1
-                received_data.quat.x = (float)data_raw_quat[0] / 16384.0f;
-                received_data.quat.y = (float)data_raw_quat[1] / 16384.0f;
-                received_data.quat.z = (float)data_raw_quat[2] / 16384.0f;
-
-                float sum_sq = (received_data.quat.x * received_data.quat.x) +
-                               (received_data.quat.y * received_data.quat.y) +
-                               (received_data.quat.z * received_data.quat.z);
-                //obliczenie w
-                if (sum_sq < 1.0f) {
-                    received_data.quat.w = sqrtf(1.0f - sum_sq);
-                } else {
-                    received_data.quat.w = 0.0f;
-                    
-                    float norm = sqrtf(sum_sq);
-                    //wektor normalny
-                    received_data.quat.x /= norm;
-                    received_data.quat.y /= norm;
-                    received_data.quat.z /= norm;
-                }
-            }
+    // SFLP 120 Hz, FIFO kontrolujemy co ok. 4 ms. Przy opoznieniu
+    // oprozniamy maks. 4 rekordy na petle, aby nie blokowac akwizycji.
+    if (imu_sflp_ready && now - last_fifo_poll_us >= 4000) {
+        last_fifo_poll_us = now;
+        lsm6dsv16x_fifo_status_t fifo_status = {0};
+        if (lsm6dsv16x_fifo_status_get(&imu_ctx, &fifo_status) != 0)
+            goto communication_error;
+        unsigned n = fifo_status.fifo_level;
+        if (n > 4)
+            n = 4;
+        for (unsigned i = 0; i < n; ++i) {
+            lsm6dsv16x_fifo_out_raw_t record = {0};
+            if (lsm6dsv16x_fifo_out_raw_get(&imu_ctx, &record) != 0)
+                goto communication_error;
+            if (record.tag == LSM6DSV16X_SFLP_GAME_ROTATION_VECTOR_TAG &&
+                decode_quaternion(record.data, &last_data))
+                last_quat_us = now;
         }
     }
-    /*
-    ESP_LOGI(ImuTAG,"Imu measured");
 
-    ESP_LOGI(ImuTAG, "=== SENSOR MEASUREMENT ===");
-    ESP_LOGI(ImuTAG, "Accel [g]:   X: %6.3f | Y: %6.3f | Z: %6.3f", 
-             received_data.accel.x, received_data.accel.y, received_data.accel.z);*/
-    /*ESP_LOGI(ImuTAG, "Gyro [dps]:  X: %6.3f | Y: %6.3f | Z: %6.3f", 
-             received_data.gyro.x,  received_data.gyro.y,  received_data.gyro.z);
-    ESP_LOGI(ImuTAG, "Quat [SFLP]: X: %6.4f | Y: %6.4f | Z: %6.4f | W: %6.4f", 
-             received_data.quat.x,  received_data.quat.y,  received_data.quat.z, received_data.quat.w);*/
+    imu_valid = last_xl_us != 0 && now - last_xl_us <= 20000;
+    if (!imu_valid) {
+        last_data.accel.x = 0;
+        last_data.accel.y = 0;
+        last_data.accel.z = 0;
+    }
+    if (last_gy_us == 0 || now - last_gy_us > 20000) {
+        last_data.gyro.x = 0;
+        last_data.gyro.y = 0;
+        last_data.gyro.z = 0;
+    }
+    if (!imu_valid || last_quat_us == 0 || now - last_quat_us > 100000) {
+        last_data.quat.x = 0;
+        last_data.quat.y = 0;
+        last_data.quat.z = 0;
+        last_data.quat.w = 0;
+    }
+    return last_data;
 
-    return received_data;
+communication_error:
+    imu_valid = false;
+    imu_fresh = false;
+    last_data = (imu_data){0};
+    last_xl_us = last_gy_us = last_quat_us = 0;
+    return last_data;
+}
+
+// Kalibracja jednopunktowa 256 par swiezych probek w bezruchu.
+// Oba wektory musza byc w TYCH SAMYCH lokalnych osiach.
+static void accel_calibrate(void)
+{
+    vector3d_t total = {0}, first_imu = {0};
+    unsigned samples = 0;
+    const TickType_t delay = pdMS_TO_TICKS(2) > 0 ? pdMS_TO_TICKS(2) : 1;
+
+    for (unsigned attempt = 0; samples < 256 && attempt < 1200; ++attempt) {
+        vTaskDelay(delay);
+        vector3d_t h = h3lis_align_axes(accel_get());
+        imu_data imu_raw = imu_get();
+        vector3d_t i = {imu_raw.accel.x, imu_raw.accel.y, imu_raw.accel.z};
+        if (!h3lis_valid || !imu_valid || !h3lis_fresh || !imu_fresh)
+            continue;
+        const float i2 = i.x*i.x + i.y*i.y + i.z*i.z;
+        const float g2 = imu_raw.gyro.x*imu_raw.gyro.x +
+                         imu_raw.gyro.y*imu_raw.gyro.y +
+                         imu_raw.gyro.z*imu_raw.gyro.z;
+        if (i2 < 0.85f*0.85f || i2 > 1.15f*1.15f || g2 > 9.0f) {
+            samples = 0;
+            total = (vector3d_t){0};
+            continue;
+        }
+        if (samples == 0)
+            first_imu = i;
+        float dx = i.x - first_imu.x, dy = i.y - first_imu.y, dz = i.z - first_imu.z;
+        if (dx*dx + dy*dy + dz*dz > 0.01f) {
+            total = (vector3d_t){0};
+            samples = 0;
+            continue;
+        }
+        total.x += h.x - i.x;
+        total.y += h.y - i.y;
+        total.z += h.z - i.z;
+        ++samples;
+    }
+
+    if (samples == 256) {
+        h3lis_bias.x = total.x / samples;
+        h3lis_bias.y = total.y / samples;
+        h3lis_bias.z = total.z / samples;
+        ESP_LOGI(TAG, "H3LIS bias (aligned) X=%.3f Y=%.3f Z=%.3f g",
+                 h3lis_bias.x, h3lis_bias.y, h3lis_bias.z);
+    } else {
+        ESP_LOGW(TAG, "H3LIS calibration failed - fallback offset from previous CSV");
+    }
 }
 
 
@@ -601,6 +782,12 @@ static void process_inactivity_and_sleep(const global_data_t *frame, int loops_p
     // Blokada usypiania
     if (get_keep_awake() ||  is_phone_connected || !config_enable_sleep) 
     {
+        seconds_in_immobility = 0;
+        loop_counter_1s = 0;
+        return;
+    }
+
+    if (!imu_valid) {
         seconds_in_immobility = 0;
         loop_counter_1s = 0;
         return;
@@ -662,6 +849,8 @@ static void handle_crash_event(
     static global_data_t post_hit_buffer[POST_HIT_SAMPLES];
 
     TickType_t last_wake_time = xTaskGetTickCount();
+    TickType_t period_ticks = pdMS_TO_TICKS(config_sensor_loop_ms);
+    if (period_ticks == 0) period_ticks = 1;
 
     seconds_in_immobility = 0;
     loop_counter_1s = 0;
@@ -669,7 +858,14 @@ static void handle_crash_event(
     //natychmiastowa rejestracja POST-HIT
     for (int i = 0; i < POST_HIT_SAMPLES; i++) {
 
-        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(config_sensor_loop_ms));
+        if (xTaskDelayUntil(&last_wake_time, period_ticks) == pdFALSE)
+        {
+            // Przekroczono czas pojedynczej iteracji
+            vTaskDelay(1);
+
+            // Ponowna synchronizacja czasu
+            last_wake_time = xTaskGetTickCount();
+        }
 
         post_hit_buffer[i] = convert_to_global_frame();
 
@@ -754,6 +950,40 @@ static void handle_normal_event(const global_data_t *current_frame)
 
 }
 
+
+
+// Wybor czujnika dotyczy WYLACZNIE detekcji zderzenia.
+// Wysylane struktury accel_h3lis i accel_imu nie sa modyfikowane.
+#define IMU_SWITCH_G      15.5f
+
+
+static float acceleration_magnitude(vector3d_t a)
+{
+    return sqrtf(a.x*a.x + a.y*a.y + a.z*a.z);
+}
+
+static float select_impact_g(const global_data_t *frame,
+                             bool imu_ok, bool h3lis_ok)
+{
+    const float imu_g =
+        acceleration_magnitude(frame->accel_imu);
+
+    const float h3lis_g =
+        acceleration_magnitude(frame->accel_h3lis);
+
+    if (!imu_ok)
+        return h3lis_ok ? h3lis_g : 0.0f;
+
+    if (!h3lis_ok)
+        return imu_g;
+
+    if (imu_g >= IMU_SWITCH_G)
+        return h3lis_g;
+
+    return imu_g;
+}
+
+
 static void sensors_reading_task(void *pvParameters)
 {
     ESP_LOGI(TAG, "Sensors production task started with REAL Light Sleep Wakeup.");
@@ -762,22 +992,36 @@ static void sensors_reading_task(void *pvParameters)
     loop_counter_1s = 0;
 
     int log_counter_3s = 0;
+    int crash_confirm_samples = 0;
 
-    //config_sensor_loop_ms - co ile pomiar danych, ile trwa petla
+    // config_sensor_loop_ms - co ile pomiar danych, ile trwa petla
     const int loops_per_second = 1000 / config_sensor_loop_ms;
     const int loops_per_3_seconds = 3000 / config_sensor_loop_ms;
+    
+    // Obliczenie liczby probek na podstawie czasu w ms (minimum 1 probka)
+    int required_crash_samples = CRASH_DEBOUNCE_MS / config_sensor_loop_ms;
+    if (required_crash_samples < 1) {
+        required_crash_samples = 1;
+    }
 
     TickType_t last_wake_time = xTaskGetTickCount();
+    TickType_t period_ticks = pdMS_TO_TICKS(config_sensor_loop_ms);
+    if (period_ticks == 0) period_ticks = 1;
+    
+    int64_t report_time = esp_timer_get_time();
+    unsigned previous_samples = h3lis_sample_count;
+    unsigned previous_overruns = h3lis_overrun_count;
+
+    unsigned missed_deadlines = 0;
     while (1)
     {
-      
         int level = gpio_get_level(PIN_IMU_INT1);
         if (level != previous_level) {
             previous_level = level;
             ESP_LOGW("GPIO", "IMU GPIO39 INT1 changed state -> %d", level);
         }
 
-        // Pobranie danych ze znormalizowanymi osiami
+        // Pobranie danych ze znormalizowanymi osiami i odjętym offsetem H3LIS
         global_data_t current_frame = convert_to_global_frame();
         current_frame.packet_type = PACKET_NORMAL;
 
@@ -785,42 +1029,83 @@ static void sensors_reading_task(void *pvParameters)
         if (++log_counter_3s >= loops_per_3_seconds) {
             log_counter_3s = 0;
             log_global_data(&current_frame);
+
+            const int64_t now = esp_timer_get_time();
+            const int64_t dt = now - report_time;
+
+            if (dt > 0) {
+                const float hz =
+                    (float)(h3lis_sample_count - previous_samples)
+                    * 1000000.0f / (float)dt;
+
+                ESP_LOGI(TAG,
+                    "H3LIS actual read rate: %.1f Hz, overrun indications: %u",
+                    hz, h3lis_overrun_count - previous_overruns);
+            }
+
+            ESP_LOGI(TAG, "Missed deadlines: %u", missed_deadlines);
+            missed_deadlines = 0;
+
+            report_time = now;
+            previous_samples = h3lis_sample_count;
+            previous_overruns = h3lis_overrun_count;
         }
 
-      
-       // Detekcja zderzenia na podstawie H3LIS
-        float h3lis_x = current_frame.accel_h3lis.x;
-        float h3lis_y = current_frame.accel_h3lis.y;
-        float h3lis_z = current_frame.accel_h3lis.z;
+        const float impact_g = select_impact_g(&current_frame,
+                                                imu_accel_is_valid(),
+                                                h3lis_sample_is_valid());
 
-        float h3lis_total_g = sqrtf(
-            h3lis_x * h3lis_x +
-            h3lis_y * h3lis_y +
-            h3lis_z * h3lis_z
-        );
+        const bool threshold_exceeded =
+            (imu_accel_is_valid() || h3lis_sample_is_valid()) &&
+            impact_g >= crash_threshold_g;
 
-        if (h3lis_total_g >= crash_threshold_g) {
-            handle_crash_event(&current_frame, h3lis_total_g);
-            last_wake_time = xTaskGetTickCount();
+        bool crash_confirmed = false;
 
+        if (threshold_exceeded) {
+            crash_confirm_samples++;
+            if (crash_confirm_samples >= required_crash_samples) {
+                crash_confirmed = true;
+                crash_confirm_samples = 0;
+            }
         } else {
+            crash_confirm_samples = 0;
+        }
+
+        if (crash_confirmed) {
+            handle_crash_event(&current_frame, impact_g);
+            last_wake_time = xTaskGetTickCount();
+        } else {
+            // Ramki z okresu potwierdzania (debounce) trafiaja do pre_hit_buffer
             handle_normal_event(&current_frame);
 
-            TickType_t before_sleep = xTaskGetTickCount();
+            // Nie usypiaj urzadzenia w trakcie zliczania probek potencjalnego zderzenia
+            if (crash_confirm_samples == 0) {
+                TickType_t before_sleep = xTaskGetTickCount();
 
-            process_inactivity_and_sleep(&current_frame, loops_per_second);
+                process_inactivity_and_sleep(&current_frame, loops_per_second);
 
-            if (xTaskGetTickCount() - before_sleep >= pdMS_TO_TICKS(config_sensor_loop_ms)) {
-                last_wake_time = xTaskGetTickCount();
+                if (xTaskGetTickCount() - before_sleep >= period_ticks) {
+                    last_wake_time = xTaskGetTickCount();
+                }
             }
         }
 
-        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(config_sensor_loop_ms));
+        if (xTaskDelayUntil(&last_wake_time, period_ticks) == pdFALSE)
+        {
+            missed_deadlines++;
+
+            vTaskDelay(1);
+            last_wake_time = xTaskGetTickCount();
+        }
     }
 }
 
 void sensors_task_start(void)
 {
+    // Wymaganie: nominalna petla 1 ms bez dodatkowych przerwan/zadan.
+    config_sensor_loop_ms = 1;
+    if (configTICK_RATE_HZ != 1000)
+        ESP_LOGW(TAG, "For 1 ms sampling use CONFIG_FREERTOS_HZ=1000");
     xTaskCreatePinnedToCore(
         sensors_reading_task,   
         "sensors_task",         
@@ -828,7 +1113,7 @@ void sensors_task_start(void)
         NULL,   //parameters                
         6,                      
         &sensors_task_handle,            
-        1                       
+        0                       
     );
 }
 

@@ -66,7 +66,7 @@ typedef struct __attribute__((packed)) {
 
 typedef struct {
     uint8_t packet_type; 
-    vector3d_t accel_h3lis;
+    vector3d_t accel_h3lis; // BLE: tylko skalibrowany, obrocony H3LIS
     vector3d_t accel_imu;
     vector3d_t gyro;
     float latitude;
@@ -98,7 +98,11 @@ void set_keep_awake(bool enabled);
 bool get_keep_awake(void);
 
 // Odczyt danych z sensorow
-vector3d_t accel_get(void);
+vector3d_t accel_get(void);                 // Surowy H3LIS w g
+vector3d_t h3lis_align_axes(vector3d_t data); // H3LIS -> osie IMU
+vector3d_t accel_get_calibrated(void);       // Wyrownany i skalibrowany
+bool h3lis_sample_is_valid(void);
+bool imu_accel_is_valid(void);
 imu_data imu_get(void);
 global_data_t convert_to_global_frame(void);
 

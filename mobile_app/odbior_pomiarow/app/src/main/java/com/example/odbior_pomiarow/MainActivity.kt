@@ -168,7 +168,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupDualCharts() {
         accelChart.apply {
-            description.text = "Przyspieszenie (Lewa: IMU [mg], Prawa: H3 High-G [G])"
+            description.text = "Przyspieszenie (Lewa: IMU [G], Prawa: H3 High-G [G])"
             setTouchEnabled(true)
             isDragEnabled = true
             isScaleXEnabled = true
@@ -176,7 +176,7 @@ class MainActivity : AppCompatActivity() {
             setPinchZoom(false)
             setBackgroundColor(Color.WHITE)
         }
-        val setImuAccel = LineDataSet(mutableListOf(), "IMU Accel [mg]").apply {
+        val setImuAccel = LineDataSet(mutableListOf(), "IMU Accel [G]").apply {
             color = Color.RED; setDrawCircles(false); lineWidth = 2f; setDrawValues(false)
             axisDependency = YAxis.AxisDependency.LEFT
         }
@@ -185,8 +185,42 @@ class MainActivity : AppCompatActivity() {
             axisDependency = YAxis.AxisDependency.RIGHT
         }
         accelChart.data = LineData(setImuAccel, setH3Accel)
-        accelChart.axisLeft.apply { textColor = Color.RED; setDrawGridLines(true) }
-        accelChart.axisRight.apply { isEnabled = true; textColor = Color.BLACK; setDrawGridLines(false) }
+        accelChart.axisLeft.apply {
+            textColor = Color.RED
+            setDrawGridLines(true)
+
+            axisMinimum = 0f
+            granularity = 0.1f
+            isGranularityEnabled = true
+            setLabelCount(5, false)
+
+            valueFormatter = object :
+                com.github.mikephil.charting.formatter.ValueFormatter() {
+
+                override fun getFormattedValue(value: Float): String {
+                    return String.format(java.util.Locale.US, "%.1f G", value)
+                }
+            }
+        }
+
+        accelChart.axisRight.apply {
+            isEnabled = true
+            textColor = Color.BLACK
+            setDrawGridLines(false)
+
+            axisMinimum = 0f
+            granularity = 0.1f
+            isGranularityEnabled = true
+            setLabelCount(5, false)
+
+            valueFormatter = object :
+                com.github.mikephil.charting.formatter.ValueFormatter() {
+
+                override fun getFormattedValue(value: Float): String {
+                    return String.format(java.util.Locale.US, "%.1f G", value)
+                }
+            }
+        }
 
         gyroChart.apply {
             description.text = "Rotacja [dps]"
@@ -243,41 +277,7 @@ class MainActivity : AppCompatActivity() {
     }
 
 
-    private class ChartFilter( private val deadband: Float,private val bypass: Float) {
-        private var previous: Float? = null
 
-        fun update(value: Float): Float {
-            val old = previous
-
-            if (!value.isFinite()) {
-                return old ?: 0f
-            }
-
-            val next = if (old == null) {
-                value
-            } else {
-                val delta = value - old
-
-                when {
-                    kotlin.math.abs(delta) >= bypass -> value
-                    kotlin.math.abs(delta) <= deadband -> old
-                    else -> old + 0.35f * delta
-                }
-            }
-            previous = next
-            return next
-        }
-        fun reset() {
-            previous = null
-        }
-    }
-
-    private val imuChartFilter = ChartFilter(30f, 500f)
-    private val h3ChartFilter = ChartFilter(0.3f, 2f)
-
-    private val gyroXChartFilter = ChartFilter(2f, 50f)
-    private val gyroYChartFilter = ChartFilter(2f, 50f)
-    private val gyroZChartFilter = ChartFilter(2f, 50f)
 
     private fun addSampleToChart(h3x: Float, h3y: Float, h3z: Float, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float) {
         runOnUiThread {
@@ -293,19 +293,17 @@ class MainActivity : AppCompatActivity() {
             val imuMagMg = sqrt((ax * ax + ay * ay + az * az).toDouble()).toFloat()
             val h3MagG = sqrt((h3x * h3x + h3y * h3y + h3z * h3z).toDouble()).toFloat()
 
-            val filteredImu = imuChartFilter.update(imuMagMg)
-            val filteredH3 = h3ChartFilter.update(h3MagG)
+            accelData.addEntry(
+                Entry(chartSampleCount, imuMagMg / 1000f), 0
+            )
 
-            val filteredGx = gyroXChartFilter.update(gx)
-            val filteredGy = gyroYChartFilter.update(gy)
-            val filteredGz = gyroZChartFilter.update(gz)
+            accelData.addEntry(
+                Entry(chartSampleCount, h3MagG), 1
+            )
 
-            accelData.addEntry(Entry(chartSampleCount, filteredImu), 0)
-            accelData.addEntry(Entry(chartSampleCount, filteredH3), 1)
-
-            gyroData.addEntry(Entry(chartSampleCount, filteredGx), 0)
-            gyroData.addEntry(Entry(chartSampleCount, filteredGy), 1)
-            gyroData.addEntry(Entry(chartSampleCount, filteredGz), 2)
+            gyroData.addEntry(Entry(chartSampleCount, gx), 0)
+            gyroData.addEntry(Entry(chartSampleCount, gy), 1)
+            gyroData.addEntry(Entry(chartSampleCount, gz), 2)
 
             chartSampleCount++
 
@@ -314,6 +312,12 @@ class MainActivity : AppCompatActivity() {
             if (setGyroX.entryCount > MAX_VISIBLE_SAMPLES) setGyroX.removeEntry(0)
             if (setGyroY.entryCount > MAX_VISIBLE_SAMPLES) setGyroY.removeEntry(0)
             if (setGyroZ.entryCount > MAX_VISIBLE_SAMPLES) setGyroZ.removeEntry(0)
+
+            accelChart.axisLeft.axisMaximum =
+                maxOf(2f, accelData.getDataSetByIndex(0).yMax * 1.15f)
+
+            accelChart.axisRight.axisMaximum =
+                maxOf(2f, accelData.getDataSetByIndex(1).yMax * 1.15f)
 
             accelData.notifyDataChanged()
             gyroData.notifyDataChanged()
@@ -336,13 +340,6 @@ class MainActivity : AppCompatActivity() {
         if (version == appliedClearVersion) return
         appliedClearVersion = version
         chartSampleCount = 0f
-
-        imuChartFilter.reset()
-        h3ChartFilter.reset()
-
-        gyroXChartFilter.reset()
-        gyroYChartFilter.reset()
-        gyroZChartFilter.reset()
 
         listOf(accelChart, gyroChart).forEach { chart ->
             chart.data?.let { data ->

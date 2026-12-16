@@ -224,31 +224,30 @@
             <!-- KONTENER NA DWA ZSYNCHRONIZOWANE WYKRESY -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="320dp"
+                android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:layout_marginBottom="16dp"
                 android:background="#FFFFFF"
                 android:elevation="2dp"
                 android:padding="4dp">
 
-                <!-- Górny Wykres: Przyspieszenia IMU oraz High-G H3 -->
+                <!-- Górny wykres: akcelerometry -->
                 <com.github.mikephil.charting.charts.LineChart
                     android:id="@+id/accelLiveChart"
                     android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1" />
+                    android:layout_height="240dp" />
 
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
                     android:background="#E0E0E0" />
 
-                <!-- Dolny Wykres: Rotacja z Żyroskopu -->
+                <!-- Dolny wykres: żyroskop -->
                 <com.github.mikephil.charting.charts.LineChart
                     android:id="@+id/gyroLiveChart"
                     android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1" />
+                    android:layout_height="160dp" />
+
             </LinearLayout>
 
 

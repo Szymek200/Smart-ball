@@ -34,6 +34,9 @@ import com.github.mikephil.charting.listener.OnChartGestureListener
 import java.util.*
 import java.util.concurrent.Executors
 import kotlin.math.sqrt
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.pow
 
 class MainActivity : AppCompatActivity() {
 
@@ -166,9 +169,57 @@ class MainActivity : AppCompatActivity() {
         checkAndRequestBlePermissions()
     }
 
+    private fun createSyncGestureListener(
+        srcChart: LineChart,
+        dstChart: LineChart
+    ): OnChartGestureListener {
+
+        return object : OnChartGestureListener {
+
+            override fun onChartScale(
+                me: MotionEvent?,
+                scaleX: Float,
+                scaleY: Float
+            ) {
+                syncCharts(srcChart, dstChart)
+            }
+
+            override fun onChartTranslate(
+                me: MotionEvent?,
+                dX: Float,
+                dY: Float
+            ) {
+                syncCharts(srcChart, dstChart)
+            }
+
+            override fun onChartGestureStart(
+                me: MotionEvent?,
+                lastPerformedGesture: ChartTouchListener.ChartGesture?
+            ) {}
+
+            override fun onChartGestureEnd(
+                me: MotionEvent?,
+                lastPerformedGesture: ChartTouchListener.ChartGesture?
+            ) {}
+
+            override fun onChartLongPressed(me: MotionEvent?) {}
+
+            override fun onChartDoubleTapped(me: MotionEvent?) {}
+
+            override fun onChartSingleTapped(me: MotionEvent?) {}
+
+            override fun onChartFling(
+                me1: MotionEvent?,
+                me2: MotionEvent?,
+                velocityX: Float,
+                velocityY: Float
+            ) {}
+        }
+    }
+
     private fun setupDualCharts() {
         accelChart.apply {
-            description.text = "Przyspieszenie (Lewa: IMU [G], Prawa: H3 High-G [G])"
+            description.text = "Przyspieszenie [G] - skala logarytmiczna"
             setTouchEnabled(true)
             isDragEnabled = true
             isScaleXEnabled = true
@@ -176,88 +227,129 @@ class MainActivity : AppCompatActivity() {
             setPinchZoom(false)
             setBackgroundColor(Color.WHITE)
         }
+
         val setImuAccel = LineDataSet(mutableListOf(), "IMU Accel [G]").apply {
-            color = Color.RED; setDrawCircles(false); lineWidth = 2f; setDrawValues(false)
+            color = Color.RED
+            setDrawCircles(false)
+            lineWidth = 2f
+            setDrawValues(false)
             axisDependency = YAxis.AxisDependency.LEFT
         }
+
         val setH3Accel = LineDataSet(mutableListOf(), "H3 High-G [G]").apply {
-            color = Color.BLACK; setDrawCircles(false); lineWidth = 2f; setDrawValues(false)
+            color = Color.BLACK
+            setDrawCircles(false)
+            lineWidth = 2f
+            setDrawValues(false)
             axisDependency = YAxis.AxisDependency.RIGHT
         }
+
         accelChart.data = LineData(setImuAccel, setH3Accel)
+
+        // Lewa oś – IMU (0–16 G), skala logarytmiczna
         accelChart.axisLeft.apply {
             textColor = Color.RED
             setDrawGridLines(true)
 
             axisMinimum = 0f
-            granularity = 0.1f
-            isGranularityEnabled = true
-            setLabelCount(5, false)
+            axisMaximum = log10(1f + 16f)
+
+            isGranularityEnabled = false
+            setLabelCount(5, true)
 
             valueFormatter = object :
                 com.github.mikephil.charting.formatter.ValueFormatter() {
 
                 override fun getFormattedValue(value: Float): String {
-                    return String.format(java.util.Locale.US, "%.1f G", value)
+                    val acceleration = 10.0.pow(value.toDouble()) - 1.0
+
+                    return String.format(
+                        java.util.Locale.US, "%.1f G", acceleration
+                    )
                 }
             }
         }
 
+        // Prawa oś – H3LIS (0–200 G), skala logarytmiczna
         accelChart.axisRight.apply {
             isEnabled = true
             textColor = Color.BLACK
             setDrawGridLines(false)
 
             axisMinimum = 0f
-            granularity = 0.1f
-            isGranularityEnabled = true
-            setLabelCount(5, false)
+            axisMaximum = log10(1f + 200f)
+
+            isGranularityEnabled = false
+            setLabelCount(5, true)
 
             valueFormatter = object :
                 com.github.mikephil.charting.formatter.ValueFormatter() {
 
                 override fun getFormattedValue(value: Float): String {
-                    return String.format(java.util.Locale.US, "%.1f G", value)
+                    val acceleration = 10.0.pow(value.toDouble()) - 1.0
+
+                    return String.format(
+                        java.util.Locale.US, "%.1f G", acceleration
+                    )
                 }
             }
         }
 
+        // Konfiguracja wykresu żyroskopu
         gyroChart.apply {
             description.text = "Rotacja [dps]"
-            setTouchEnabled(true); isDragEnabled = true; isScaleXEnabled = true; isScaleYEnabled = false
-            setPinchZoom(false); setBackgroundColor(Color.WHITE)
+            setTouchEnabled(true)
+            isDragEnabled = true
+            isScaleXEnabled = true
+            isScaleYEnabled = false
+            setPinchZoom(false)
+            setBackgroundColor(Color.WHITE)
         }
+
         val setGyroX = LineDataSet(mutableListOf(), "Żyroskop X").apply {
-            color = Color.BLUE; setDrawCircles(false); lineWidth = 2.5f; setDrawValues(false)
+            color = Color.BLUE
+            setDrawCircles(false)
+            lineWidth = 2.5f
+            setDrawValues(false)
             axisDependency = YAxis.AxisDependency.LEFT
         }
+
         val setGyroY = LineDataSet(mutableListOf(), "Żyroskop Y").apply {
-            color = Color.parseColor("#4CAF50"); setDrawCircles(false); lineWidth = 2.5f; setDrawValues(false)
+            color = Color.parseColor("#4CAF50")
+            setDrawCircles(false)
+            lineWidth = 2.5f
+            setDrawValues(false)
             axisDependency = YAxis.AxisDependency.LEFT
         }
+
         val setGyroZ = LineDataSet(mutableListOf(), "Żyroskop Z").apply {
-            color = Color.parseColor("#FF9800"); setDrawCircles(false); lineWidth = 2.5f; setDrawValues(false)
+            color = Color.parseColor("#FF9800")
+            setDrawCircles(false)
+            lineWidth = 2.5f
+            setDrawValues(false)
             axisDependency = YAxis.AxisDependency.LEFT
         }
+
         gyroChart.data = LineData(setGyroX, setGyroY, setGyroZ)
-        gyroChart.axisLeft.apply { textColor = Color.BLACK; setDrawGridLines(true); spaceTop = 20f; spaceBottom = 20f }
+
+        // Początkowa symetryczna skala żyroskopu
+        gyroChart.axisLeft.apply {
+            textColor = Color.BLACK
+            setDrawGridLines(true)
+
+            axisMinimum = -10f
+            axisMaximum = 10f
+
+            setLabelCount(5, true)
+        }
+
         gyroChart.axisRight.isEnabled = false
 
-        accelChart.onChartGestureListener = createSyncGestureListener(accelChart, gyroChart)
-        gyroChart.onChartGestureListener = createSyncGestureListener(gyroChart, accelChart)
-    }
+        accelChart.onChartGestureListener =
+            createSyncGestureListener(accelChart, gyroChart)
 
-    private fun createSyncGestureListener(srcChart: LineChart, dstChart: LineChart): OnChartGestureListener {
-        return object : OnChartGestureListener {
-            override fun onChartScale(me: MotionEvent?, scaleX: Float, scaleY: Float) { syncCharts(srcChart, dstChart) }
-            override fun onChartTranslate(me: MotionEvent?, dX: Float, dY: Float) { syncCharts(srcChart, dstChart) }
-            override fun onChartGestureStart(me: MotionEvent?, lastPerformedGesture: ChartTouchListener.ChartGesture?) {}
-            override fun onChartGestureEnd(me: MotionEvent?, lastPerformedGesture: ChartTouchListener.ChartGesture?) {}
-            override fun onChartLongPressed(me: MotionEvent?) {}
-            override fun onChartDoubleTapped(me: MotionEvent?) {}
-            override fun onChartSingleTapped(me: MotionEvent?) {}
-            override fun onChartFling(me1: MotionEvent?, me2: MotionEvent?, velocityX: Float, velocityY: Float) {}
-        }
+        gyroChart.onChartGestureListener =
+            createSyncGestureListener(gyroChart, accelChart)
     }
 
     private fun syncCharts(src: LineChart, dst: LineChart) {
@@ -279,54 +371,94 @@ class MainActivity : AppCompatActivity() {
 
 
 
-    private fun addSampleToChart(h3x: Float, h3y: Float, h3z: Float, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float) {
+    private fun addSampleToChart(
+        h3x: Float,
+        h3y: Float,
+        h3z: Float,
+        ax: Float,
+        ay: Float,
+        az: Float,
+        gx: Float,
+        gy: Float,
+        gz: Float
+    ) {
         runOnUiThread {
             val accelData = accelChart.data ?: return@runOnUiThread
             val gyroData = gyroChart.data ?: return@runOnUiThread
 
             val setImu = accelData.getDataSetByIndex(0)
             val setH3 = accelData.getDataSetByIndex(1)
+
             val setGyroX = gyroData.getDataSetByIndex(0)
             val setGyroY = gyroData.getDataSetByIndex(1)
             val setGyroZ = gyroData.getDataSetByIndex(2)
 
-            val imuMagMg = sqrt((ax * ax + ay * ay + az * az).toDouble()).toFloat()
-            val h3MagG = sqrt((h3x * h3x + h3y * h3y + h3z * h3z).toDouble()).toFloat()
+            // Obliczanie rzeczywistych wartości przyspieszenia
+            val imuMagMg =
+                sqrt((ax * ax + ay * ay + az * az).toDouble()).toFloat()
+
+            val h3MagG =
+                sqrt((h3x * h3x + h3y * h3y + h3z * h3z).toDouble()).toFloat()
+
+            // Przekształcenie logarytmiczne WYŁĄCZNIE do wizualizacji
+            val imuChartValue = log10(1f + imuMagMg / 1000f)
+            val h3ChartValue = log10(1f + h3MagG)
 
             accelData.addEntry(
-                Entry(chartSampleCount, imuMagMg / 1000f), 0
+                Entry(chartSampleCount, imuChartValue), 0
             )
 
             accelData.addEntry(
-                Entry(chartSampleCount, h3MagG), 1
+                Entry(chartSampleCount, h3ChartValue), 1
             )
 
+            // Żyroskop – wartości bez przekształcenia
             gyroData.addEntry(Entry(chartSampleCount, gx), 0)
             gyroData.addEntry(Entry(chartSampleCount, gy), 1)
             gyroData.addEntry(Entry(chartSampleCount, gz), 2)
 
             chartSampleCount++
 
-            if (setImu.entryCount > MAX_VISIBLE_SAMPLES) setImu.removeEntry(0)
-            if (setH3.entryCount > MAX_VISIBLE_SAMPLES) setH3.removeEntry(0)
-            if (setGyroX.entryCount > MAX_VISIBLE_SAMPLES) setGyroX.removeEntry(0)
-            if (setGyroY.entryCount > MAX_VISIBLE_SAMPLES) setGyroY.removeEntry(0)
-            if (setGyroZ.entryCount > MAX_VISIBLE_SAMPLES) setGyroZ.removeEntry(0)
+            // Usuwanie najstarszych próbek z wykresów
+            if (setImu.entryCount > MAX_VISIBLE_SAMPLES)
+                setImu.removeEntry(0)
 
-            accelChart.axisLeft.axisMaximum =
-                maxOf(2f, accelData.getDataSetByIndex(0).yMax * 1.15f)
+            if (setH3.entryCount > MAX_VISIBLE_SAMPLES)
+                setH3.removeEntry(0)
 
-            accelChart.axisRight.axisMaximum =
-                maxOf(2f, accelData.getDataSetByIndex(1).yMax * 1.15f)
+            if (setGyroX.entryCount > MAX_VISIBLE_SAMPLES)
+                setGyroX.removeEntry(0)
+
+            if (setGyroY.entryCount > MAX_VISIBLE_SAMPLES)
+                setGyroY.removeEntry(0)
+
+            if (setGyroZ.entryCount > MAX_VISIBLE_SAMPLES)
+                setGyroZ.removeEntry(0)
 
             accelData.notifyDataChanged()
             gyroData.notifyDataChanged()
+
+            // Dynamiczna, symetryczna skala żyroskopu
+            val gyroMax = maxOf(
+                abs(gyroData.yMin),
+                abs(gyroData.yMax)
+            )
+
+            val gyroRange = maxOf(10f, gyroMax * 1.15f)
+
+            gyroChart.axisLeft.axisMinimum = -gyroRange
+            gyroChart.axisLeft.axisMaximum = gyroRange
+
             accelChart.notifyDataSetChanged()
             gyroChart.notifyDataSetChanged()
 
-            val minX = (chartSampleCount - MAX_VISIBLE_SAMPLES).coerceAtLeast(0f)
+            // Aktualizacja zakresu poziomego obu wykresów
+            val minX =
+                (chartSampleCount - MAX_VISIBLE_SAMPLES).coerceAtLeast(0f)
+
             accelChart.xAxis.axisMinimum = minX
             accelChart.xAxis.axisMaximum = chartSampleCount
+
             gyroChart.xAxis.axisMinimum = minX
             gyroChart.xAxis.axisMaximum = chartSampleCount
 

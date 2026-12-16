@@ -55,23 +55,47 @@ internal class BleTelemetry(
         }
     }
 
-    fun enqueuePacket(bytes: ByteArray, isCurrentLink: () -> Boolean) {
+    fun enqueuePacket(
+        bytes: ByteArray,
+        isCurrentLink: () -> Boolean
+    ) {
         val receivedAt = System.currentTimeMillis()
         val queuedAt = SystemClock.elapsedRealtime()
+
         synchronized(ingressLock) {
             if (!isCurrentLink()) return
+
             val generation = linkGeneration
+
             if (firstNotification) {
                 firstNotification = false
-                Log.i(TAG, "BLE LINK: first notification ${bytes.size} B")
+
+                Log.i(
+                    TAG,
+                    "BLE LINK: first notification ${bytes.size} B"
+                )
             }
+
             val copy = bytes.copyOf()
+
+            // Szybka ścieżka wizualizacji, poza telemetryWorker
+            publishPacketUi(copy, generation)
+
+            // Niezależne przetwarzanie i zapisywanie danych
             enqueueWork {
                 val now = SystemClock.elapsedRealtime()
-                if (now - queuedAt > 250L && now - lastLagWarningAt > 2000L) {
+
+                if (now - queuedAt > 250L &&
+                    now - lastLagWarningAt > 2000L
+                ) {
                     lastLagWarningAt = now
-                    Log.w(TAG, "TELEMETRY LAG: ${now - queuedAt} ms")
+
+                    Log.w(
+                        TAG,
+                        "TELEMETRY LAG: ${now - queuedAt} ms"
+                    )
                 }
+
                 handleIncomingData(copy, receivedAt, generation)
             }
         }
@@ -189,20 +213,7 @@ internal class BleTelemetry(
                 Log.w(TAG, "Unknown packet type: $type")
                 return
             }
-            val hasBattery = buffer.remaining() >= 8
-            val voltage = if (hasBattery) buffer.float else latestBatteryVoltage
-            val percent = if (hasBattery) buffer.float else latestBatteryPercent
-
-            if (type != 2 && generation == linkGeneration) {
-                latestLat = lat
-                latestLon = lon
-                latestFix = fix
-                latestBatteryVoltage = voltage
-                latestBatteryPercent = percent
-                publishUi(UiFrame(generation, type,
-                    floatArrayOf(h3x, h3y, h3z, ax * 1000f, ay * 1000f, az * 1000f, gx, gy, gz),
-                    lat, lon, fix, voltage, percent, hasBattery))
-            }
+           
             // Avoid formatting a long log string for every incoming packet.
             if (type == 1 || type == 4) Log.d(TAG, "BLE RX: TYPE=$type bytes=${bytes.size}")
 
@@ -286,6 +297,61 @@ internal class BleTelemetry(
             handler.post { onHitEventReceivedListener?.invoke(saved) }
         }
         flightBuffer.clear()
+    }
+    private fun publishPacketUi(
+        bytes: ByteArray,
+        generation: Long
+    ) {
+        if (bytes.size < 46) return
+        if (generation != linkGeneration) return
+
+        val buffer = java.nio.ByteBuffer.wrap(bytes)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+
+        val type = buffer.get().toInt() and 0xFF
+
+        if (type !in 0..4 || type == 2) return
+
+        val values = FloatArray(9) {
+            buffer.float
+        }
+
+        // Konwersja IMU z G na mg
+        values[3] *= 1000f
+        values[4] *= 1000f
+        values[5] *= 1000f
+
+        val lat = buffer.float
+        val lon = buffer.float
+        val fix = buffer.get() != 0.toByte()
+
+        val hasBattery = buffer.remaining() >= 8
+
+        val voltage =
+            if (hasBattery) buffer.float else latestBatteryVoltage
+
+        val percent =
+            if (hasBattery) buffer.float else latestBatteryPercent
+
+        latestLat = lat
+        latestLon = lon
+        latestFix = fix
+        latestBatteryVoltage = voltage
+        latestBatteryPercent = percent
+
+        publishUi(
+            UiFrame(
+                generation,
+                type,
+                values,
+                lat,
+                lon,
+                fix,
+                voltage,
+                percent,
+                hasBattery
+            )
+        )
     }
 
     private fun finishHit(endReceived: Boolean) {
